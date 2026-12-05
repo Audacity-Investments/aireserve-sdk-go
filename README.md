@@ -585,6 +585,9 @@ Errors map to the same typed errors as `Converse` (401 →
 |------|---------|
 | `gemini-2.5-flash-image` | token-based (≈ $0.039 / image) |
 | `gemini-3.1-flash-image` | token-based + $0.067 / image at 1K resolution |
+| `gemini-nano-banana-2.1` | token-based (≈ $0.034 / image at 1K, $0.050 at 2K, $0.113 at 4K) |
+| `gemini-3.1-flash-lite-image` | token-based (≈ $0.034 / image, 1K output only) |
+| `gemini-3-pro-image` | token-based (≈ $0.134 / image at 1K or 2K, $0.24 at 4K) |
 | `gpt-image-1` | token-based ($5.00 / 1M text input, $40.00 / 1M image output tokens) |
 
 Per-image models bill a flat rate per generated image; token-based models
