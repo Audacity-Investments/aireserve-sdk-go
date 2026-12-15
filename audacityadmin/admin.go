@@ -73,8 +73,11 @@ func (e *ConfirmationRequired) Error() string {
 
 type callAnswer struct {
 	Outcome
-	ConfirmNote  string `json:"confirmNote,omitempty"`
-	ConfirmToken string `json:"confirmToken,omitempty"`
+	// Distinguish omitted or null fields from a valid negative outcome.
+	ExecutedOK      *bool   `json:"ok"`
+	ExecutedMessage *string `json:"message"`
+	ConfirmNote     string  `json:"confirmNote,omitempty"`
+	ConfirmToken    string  `json:"confirmToken,omitempty"`
 }
 
 // CatalogEntry describes one operation the token may call.
@@ -96,7 +99,10 @@ type Error struct {
 	Status            int
 	Message           string
 	RetryAfterSeconds int
+	cause             error
 }
+
+func (e *Error) Unwrap() error { return e.cause }
 
 func (e *Error) Error() string {
 	return fmt.Sprintf("aireserve admin: %s (%d): %s", e.Code, e.Status, e.Message)
@@ -139,6 +145,12 @@ func New(opts Options) (*Client, error) {
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Timeout: 120 * time.Second}
 	}
+	if opts.HTTPClient.CheckRedirect == nil {
+		// A management POST can contain a write-only value. Never replay it at a redirect target.
+		client := *opts.HTTPClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		opts.HTTPClient = &client
+	}
 	c := &Client{opts: opts}
 	c.Analytics = &AnalyticsAdmin{c: c}
 	c.ApiKeys = &ApiKeysAdmin{c: c}
@@ -166,8 +178,13 @@ func (c *Client) Ops(ctx context.Context) ([]CatalogEntry, error) {
 	var out struct {
 		Ops []CatalogEntry `json:"ops"`
 	}
-	if err := json.Unmarshal(body, &out); err != nil {
+	if err := json.Unmarshal(body, &out); err != nil || out.Ops == nil {
 		return nil, &Error{Code: "http_error", Message: "malformed catalog response"}
+	}
+	for _, entry := range out.Ops {
+		if entry.ID == "" || entry.Domain == "" || entry.Kind == "" || entry.Blurb == "" || len(entry.InputSchema) == 0 || string(entry.InputSchema) == "null" {
+			return nil, &Error{Code: "http_error", Message: "malformed catalog entry"}
+		}
 	}
 	return out.Ops, nil
 }
@@ -180,25 +197,40 @@ func (c *Client) Call(ctx context.Context, opID string, input map[string]any) (*
 // Confirm runs the second leg of a high-stakes operation: the same operation
 // and input as the call that returned *ConfirmationRequired, plus its token.
 func (c *Client) Confirm(ctx context.Context, opID string, input map[string]any, confirmToken string) (*Outcome, error) {
-	return c.post(ctx, opID, input, confirmToken)
+	if strings.TrimSpace(confirmToken) == "" {
+		return nil, &Error{Code: "invalid_input", Message: "a confirmation token is required"}
+	}
+	return c.submit(ctx, opID, input, confirmToken)
 }
 
 func (c *Client) call(ctx context.Context, opID string, input map[string]any) (*Outcome, error) {
-	out, err := c.post(ctx, opID, input, "")
+	return c.submit(ctx, opID, input, "")
+}
+
+func (c *Client) submit(ctx context.Context, opID string, input map[string]any, token string) (*Outcome, error) {
+	// Freeze the exact input across both legs, including values with custom MarshalJSON methods.
+	body := make(map[string]json.RawMessage, len(input)+1)
+	for k, v := range input {
+		if k == confirmTokenField {
+			return nil, &Error{Code: "invalid_input", Message: "use Confirm to supply a confirmation token"}
+		}
+		field, err := json.Marshal(v)
+		if err != nil {
+			return nil, &Error{Code: "invalid_input", Message: err.Error()}
+		}
+		body[k] = field
+	}
+	out, err := c.post(ctx, opID, body, token)
 	var pending *ConfirmationRequired
-	if err != nil && errors.As(err, &pending) && c.opts.AutoConfirm {
-		return c.post(ctx, opID, input, pending.ConfirmToken)
+	if token == "" && c.opts.AutoConfirm && errors.As(err, &pending) {
+		return c.post(ctx, opID, body, pending.ConfirmToken)
 	}
 	return out, err
 }
 
-func (c *Client) post(ctx context.Context, opID string, input map[string]any, confirmToken string) (*Outcome, error) {
-	body := make(map[string]any, len(input)+1)
-	for k, v := range input {
-		body[k] = v
-	}
+func (c *Client) post(ctx context.Context, opID string, body map[string]json.RawMessage, confirmToken string) (*Outcome, error) {
 	if confirmToken != "" {
-		body[confirmTokenField] = confirmToken
+		body[confirmTokenField], _ = json.Marshal(confirmToken)
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -209,13 +241,32 @@ func (c *Client) post(ctx context.Context, opID string, input map[string]any, co
 		return nil, err
 	}
 	var answer callAnswer
-	if err := json.Unmarshal(raw, &answer); err != nil {
+	if err := json.Unmarshal(raw, &answer); err != nil || strings.TrimSpace(answer.Summary) == "" {
 		return nil, &Error{Code: "http_error", Message: "malformed outcome"}
 	}
 	if answer.Status == "needs_confirmation" {
+		if strings.TrimSpace(answer.ConfirmToken) == "" {
+			return nil, &Error{Code: "http_error", Message: "malformed confirmation"}
+		}
 		return nil, &ConfirmationRequired{Summary: answer.Summary, ConfirmNote: answer.ConfirmNote, ConfirmToken: answer.ConfirmToken}
 	}
+	if answer.Status != "executed" || answer.ExecutedOK == nil || answer.ExecutedMessage == nil {
+		return nil, &Error{Code: "http_error", Message: "malformed outcome"}
+	}
+	answer.OK, answer.Message = *answer.ExecutedOK, *answer.ExecutedMessage
 	return &answer.Outcome, nil
+}
+
+func retryAfter(value string) int {
+	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
+		return seconds
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		if delay := time.Until(date); delay > 0 {
+			return int((delay-1)/time.Second) + 1
+		}
+	}
+	return 0
 }
 
 func (c *Client) do(ctx context.Context, method, path string, payload []byte) ([]byte, error) {
@@ -225,7 +276,7 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) ([
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.opts.BaseURL+path, reader)
 	if err != nil {
-		return nil, &Error{Code: "network_error", Message: err.Error()}
+		return nil, &Error{Code: "network_error", Message: err.Error(), cause: err}
 	}
 	req.Header.Set("Authorization", "Bearer "+c.opts.ManagementToken)
 	req.Header.Set("Accept", "application/json")
@@ -234,12 +285,12 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) ([
 	}
 	res, err := c.opts.HTTPClient.Do(req)
 	if err != nil {
-		return nil, &Error{Code: "network_error", Message: err.Error()}
+		return nil, &Error{Code: "network_error", Message: err.Error(), cause: err}
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return nil, &Error{Code: "network_error", Status: res.StatusCode, Message: err.Error()}
+		return nil, &Error{Code: "network_error", Status: res.StatusCode, Message: err.Error(), cause: err}
 	}
 	if res.StatusCode == http.StatusOK || res.StatusCode == http.StatusUnprocessableEntity || res.StatusCode == 428 {
 		return body, nil
@@ -266,7 +317,7 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) ([
 	if msg == "" {
 		msg = http.StatusText(res.StatusCode)
 	}
-	retry, _ := strconv.Atoi(res.Header.Get("Retry-After"))
+	retry := retryAfter(res.Header.Get("Retry-After"))
 	return nil, &Error{Code: code, Status: res.StatusCode, Message: msg, RetryAfterSeconds: retry}
 }
 
