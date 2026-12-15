@@ -72,6 +72,30 @@ func TestMalformedResponsesNeverAuthorizeAnotherCall(t *testing.T) {
 	}
 }
 
+func TestResponseStatusAndDeadline(t *testing.T) {
+	custom := &http.Client{}
+	client, err := New(Options{HTTPClient: custom, ManagementToken: "fixture"})
+	if err != nil || client.opts.HTTPClient.Timeout != 120*time.Second || custom.Timeout != 0 || custom.CheckRedirect != nil {
+		t.Fatal("expected a bounded private copy of the custom client")
+	}
+	c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(428)
+			io.WriteString(w, `{"ops":[]}`)
+			return
+		}
+		w.WriteHeader(404)
+		io.WriteString(w, `{"status":"executed","ok":false,"message":"Fleet not found","code":"not_found"}`)
+	})
+	var refusal *Error
+	if _, err := c.Ops(context.Background()); !errors.As(err, &refusal) || refusal.Status != 428 {
+		t.Fatal("lost malformed response status", err)
+	}
+	if _, err := c.Call(context.Background(), "op", nil); !errors.As(err, &refusal) || refusal.Message != "Fleet not found" {
+		t.Fatal("lost the error message", err)
+	}
+}
+
 func TestTransport(t *testing.T) {
 	c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {

@@ -37,7 +37,7 @@ type Options struct {
 	ManagementToken string
 	// BaseURL is the gateway origin without /v1. Defaults to AIRESERVE_BASE_URL or https://api.aireserve.com.
 	BaseURL string
-	// HTTPClient defaults to a client with a 120s timeout (some operations wait on a provider).
+	// HTTPClient is copied. Defaults are a 120s timeout and no redirects.
 	HTTPClient *http.Client
 	// AutoConfirm repeats a high-stakes operation's call with its confirm token at
 	// once instead of returning *ConfirmationRequired. For unattended automation only.
@@ -127,13 +127,13 @@ type Client struct {
 	Training       *TrainingAdmin
 }
 
-// New builds a Client. It returns an error when no management token is available.
+// New reads Options.ManagementToken or AIRESERVE_MCP_TOKEN, not the CLI's login store.
 func New(opts Options) (*Client, error) {
 	if opts.ManagementToken == "" {
 		opts.ManagementToken = os.Getenv("AIRESERVE_MCP_TOKEN")
 	}
 	if opts.ManagementToken == "" {
-		return nil, errors.New("aireserve admin: a management token is required (set AIRESERVE_MCP_TOKEN or run `aireserve login`)")
+		return nil, errors.New("aireserve admin: pass ManagementToken or set AIRESERVE_MCP_TOKEN")
 	}
 	if opts.BaseURL == "" {
 		opts.BaseURL = os.Getenv("AIRESERVE_BASE_URL")
@@ -142,15 +142,18 @@ func New(opts Options) (*Client, error) {
 		opts.BaseURL = "https://api.aireserve.com"
 	}
 	opts.BaseURL = strings.TrimSuffix(strings.TrimRight(opts.BaseURL, "/"), "/v1")
-	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: 120 * time.Second}
+	var client http.Client
+	if opts.HTTPClient != nil {
+		client = *opts.HTTPClient
 	}
-	if opts.HTTPClient.CheckRedirect == nil {
+	if client.Timeout <= 0 {
+		client.Timeout = 120 * time.Second
+	}
+	if client.CheckRedirect == nil {
 		// A management POST can contain a write-only value. Never replay it at a redirect target.
-		client := *opts.HTTPClient
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		opts.HTTPClient = &client
 	}
+	opts.HTTPClient = &client
 	c := &Client{opts: opts}
 	c.Analytics = &AnalyticsAdmin{c: c}
 	c.ApiKeys = &ApiKeysAdmin{c: c}
@@ -171,19 +174,19 @@ func New(opts Options) (*Client, error) {
 
 // Ops lists the operations this token may call, filtered by its owner's role.
 func (c *Client) Ops(ctx context.Context) ([]CatalogEntry, error) {
-	body, err := c.do(ctx, http.MethodGet, adminAPIPrefix+"/ops", nil)
+	body, status, err := c.do(ctx, http.MethodGet, adminAPIPrefix+"/ops", nil)
 	if err != nil {
 		return nil, err
 	}
 	var out struct {
 		Ops []CatalogEntry `json:"ops"`
 	}
-	if err := json.Unmarshal(body, &out); err != nil || out.Ops == nil {
-		return nil, &Error{Code: "http_error", Message: "malformed catalog response"}
+	if err := json.Unmarshal(body, &out); status != http.StatusOK || err != nil || out.Ops == nil {
+		return nil, &Error{Code: "http_error", Status: status, Message: "malformed catalog response"}
 	}
 	for _, entry := range out.Ops {
 		if entry.ID == "" || entry.Domain == "" || entry.Kind == "" || entry.Blurb == "" || len(entry.InputSchema) == 0 || string(entry.InputSchema) == "null" {
-			return nil, &Error{Code: "http_error", Message: "malformed catalog entry"}
+			return nil, &Error{Code: "http_error", Status: status, Message: "malformed catalog entry"}
 		}
 	}
 	return out.Ops, nil
@@ -236,22 +239,22 @@ func (c *Client) post(ctx context.Context, opID string, body map[string]json.Raw
 	if err != nil {
 		return nil, &Error{Code: "invalid_input", Message: err.Error()}
 	}
-	raw, err := c.do(ctx, http.MethodPost, adminAPIPrefix+"/"+opID, payload)
+	raw, status, err := c.do(ctx, http.MethodPost, adminAPIPrefix+"/"+opID, payload)
 	if err != nil {
 		return nil, err
 	}
 	var answer callAnswer
 	if err := json.Unmarshal(raw, &answer); err != nil || strings.TrimSpace(answer.Summary) == "" {
-		return nil, &Error{Code: "http_error", Message: "malformed outcome"}
+		return nil, &Error{Code: "http_error", Status: status, Message: "malformed outcome"}
 	}
-	if answer.Status == "needs_confirmation" {
-		if strings.TrimSpace(answer.ConfirmToken) == "" {
-			return nil, &Error{Code: "http_error", Message: "malformed confirmation"}
+	if status == 428 {
+		if answer.Status != "needs_confirmation" || strings.TrimSpace(answer.ConfirmToken) == "" {
+			return nil, &Error{Code: "http_error", Status: status, Message: "malformed confirmation"}
 		}
 		return nil, &ConfirmationRequired{Summary: answer.Summary, ConfirmNote: answer.ConfirmNote, ConfirmToken: answer.ConfirmToken}
 	}
-	if answer.Status != "executed" || answer.ExecutedOK == nil || answer.ExecutedMessage == nil {
-		return nil, &Error{Code: "http_error", Message: "malformed outcome"}
+	if answer.Status != "executed" || answer.ExecutedOK == nil || answer.ExecutedMessage == nil || *answer.ExecutedOK != (status == http.StatusOK) {
+		return nil, &Error{Code: "http_error", Status: status, Message: "malformed outcome"}
 	}
 	answer.OK, answer.Message = *answer.ExecutedOK, *answer.ExecutedMessage
 	return &answer.Outcome, nil
@@ -269,14 +272,14 @@ func retryAfter(value string) int {
 	return 0
 }
 
-func (c *Client) do(ctx context.Context, method, path string, payload []byte) ([]byte, error) {
+func (c *Client) do(ctx context.Context, method, path string, payload []byte) ([]byte, int, error) {
 	var reader io.Reader
 	if payload != nil {
 		reader = bytes.NewReader(payload)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.opts.BaseURL+path, reader)
 	if err != nil {
-		return nil, &Error{Code: "network_error", Message: err.Error(), cause: err}
+		return nil, 0, &Error{Code: "network_error", Message: err.Error(), cause: err}
 	}
 	req.Header.Set("Authorization", "Bearer "+c.opts.ManagementToken)
 	req.Header.Set("Accept", "application/json")
@@ -285,19 +288,20 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) ([
 	}
 	res, err := c.opts.HTTPClient.Do(req)
 	if err != nil {
-		return nil, &Error{Code: "network_error", Message: err.Error(), cause: err}
+		return nil, 0, &Error{Code: "network_error", Message: err.Error(), cause: err}
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return nil, &Error{Code: "network_error", Status: res.StatusCode, Message: err.Error(), cause: err}
+		return nil, res.StatusCode, &Error{Code: "network_error", Status: res.StatusCode, Message: err.Error(), cause: err}
 	}
 	if res.StatusCode == http.StatusOK || res.StatusCode == http.StatusUnprocessableEntity || res.StatusCode == 428 {
-		return body, nil
+		return body, res.StatusCode, nil
 	}
 	var envelope struct {
 		Code             string `json:"code"`
 		Err              string `json:"error"`
+		Message          string `json:"message"`
 		ErrorDescription string `json:"error_description"`
 	}
 	_ = json.Unmarshal(body, &envelope)
@@ -315,10 +319,13 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) ([
 		msg = envelope.Err
 	}
 	if msg == "" {
+		msg = envelope.Message
+	}
+	if msg == "" {
 		msg = http.StatusText(res.StatusCode)
 	}
 	retry := retryAfter(res.Header.Get("Retry-After"))
-	return nil, &Error{Code: code, Status: res.StatusCode, Message: msg, RetryAfterSeconds: retry}
+	return nil, res.StatusCode, &Error{Code: code, Status: res.StatusCode, Message: msg, RetryAfterSeconds: retry}
 }
 
 // AnalyticsAdmin groups the analytics operations.
@@ -416,7 +423,7 @@ func (a *ApiKeysAdmin) CheckCopilotKeyTraffic(ctx context.Context, input map[str
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - platform (required): The cloud: vertex (Google Cloud Vertex AI), azure-foundry (Azure AI Foundry), bedrock (Amazon Bedrock)
 //   - authKind (required): How the secret signs in. vertex + service-account: secret = the whole downloaded JSON key file; needs location. azure-foundry + entra: secret = the Entra app's client secret; needs tenantId, entraClientId, subscriptionId, resourceGroup, accountName, host. azure-foundry + api-key: secret = the resource key (azure-foundry) or the Amazon Bedrock API key (bedrock); needs host. bedrock + api-key: secret = the resource key (azure-foundry) or the Amazon Bedrock API key (bedrock); needs region. bedrock + access-key: secret = the IAM secret access key; needs region, accessKeyId.
-//   - secret (required): The credential as the user gave it, sent once, checked against the cloud and stored encrypted; never returned by any read. For vertex, the whole downloaded service-account JSON key file.
+//   - secret (required): The credential as the user gave it. Two-step confirmation sends the same input on both calls. On execution the credential is checked against the cloud and stored encrypted; never returned by any read. For vertex, the whole downloaded service-account JSON key file.
 //   - host: azure-foundry: the resource's endpoint or hostname. Omit for vertex and bedrock (derived).
 //   - location: vertex: the Vertex AI location, e.g. us-central1
 //   - region: bedrock: the Bedrock region, e.g. us-east-1
