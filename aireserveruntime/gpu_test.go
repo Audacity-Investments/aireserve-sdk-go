@@ -95,6 +95,8 @@ func TestGpuOfferSearchUsesTheFullTopology(t *testing.T) {
 	}
 	req := rs.last()
 	if req.Method != "POST" || req.Path != "/v1/gpu/offers/search" || req.Headers.Get("Idempotency-Key") != "" ||
+		req.Body["environment"] != "bare_metal" || req.Body["deployment"] != "cluster" ||
+		req.Body["purchasingModel"] != "on_demand" || req.Body["acceleratorFamily"] != "B300" ||
 		req.Body["nodes"] != float64(8) || req.Body["gpusPerNode"] != float64(8) || req.Body["interconnect"] != "infiniband" {
 		t.Fatalf("incorrect read-only search: %s %s %v", req.Method, req.Path, req.Body)
 	}
@@ -106,6 +108,53 @@ func TestGpuSearchRefusesIncompleteResult(t *testing.T) {
 	})
 	if _, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{}); err == nil {
 		t.Fatal("malformed inventory is not an empty market")
+	}
+}
+
+func TestGpuSearchValidatesEachMatch(t *testing.T) {
+	match := func(nodes, available int, price any) map[string]any {
+		return map[string]any{
+			"environment": "container", "deployment": "single", "purchasingModel": "on_demand",
+			"status": "sold_out", "availableNodes": available, "price": price,
+			"hardware": map[string]int{"nodes": nodes, "gpusPerNode": 1, "totalGpus": 1},
+		}
+	}
+	soldOut := match(1, 0, nil)
+	for _, tc := range []struct {
+		name    string
+		matches []any
+		invalid bool
+	}{
+		{"empty", []any{}, false},
+		{"known zero", []any{soldOut}, false},
+		{"null after valid row", []any{soldOut, nil}, true},
+		{"empty object", []any{map[string]any{}}, true},
+		{"zero requested nodes", []any{match(0, 0, nil)}, true},
+		{"negative stock", []any{match(1, -1, nil)}, true},
+		{"empty price", []any{match(1, 0, map[string]any{})}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{
+					"coverage": "partial", "matches": tc.matches, "excluded": []any{}, "alternatives": []any{},
+					"facets": map[string]any{"environments": []string{"container"}},
+				}),
+			})
+			got, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{})
+			if tc.invalid {
+				var sdkErr *types.SdkError
+				if got != nil || !errors.As(err, &sdkErr) {
+					t.Fatalf("invalid match returned %+v, %v", got, err)
+				}
+				return
+			}
+			if err != nil || got.Matches == nil || len(got.Matches) != len(tc.matches) {
+				t.Fatalf("search: %+v, %v", got, err)
+			}
+			if len(got.Matches) > 0 && (got.Matches[0].AvailableNodes == nil || *got.Matches[0].AvailableNodes != 0 || got.Matches[0].Price != nil) {
+				t.Fatal("expected a known zero count and unknown price")
+			}
+		})
 	}
 }
 
@@ -666,6 +715,9 @@ func TestFixtureVolumeGrowAndCluster(t *testing.T) {
 	if !errors.As(err, &nc) || nc.Reason != "price_ceiling" {
 		t.Fatalf("grow ceiling: %#v", err)
 	}
+	if req := rs.last(); req.Method != "PATCH" || req.Body["sizeGb"] != float64(500) || req.Body["maxHourlyPrice"] != "0.000001" {
+		t.Fatalf("capped grow request: %v", req.Body)
+	}
 	after, _ := client.Gpu.Volumes.Get(ctx, volumeID)
 	if after.SizeGb != before.SizeGb {
 		t.Fatal("a refused grow changed the volume")
@@ -673,6 +725,10 @@ func TestFixtureVolumeGrowAndCluster(t *testing.T) {
 	op, err := client.Gpu.Volumes.Grow(ctx, volumeID, &aireserveruntime.GrowVolumeInput{SizeGb: 500})
 	if err != nil {
 		t.Fatal(err)
+	}
+	req := rs.last()
+	if _, capped := req.Body["maxHourlyPrice"]; req.Method != "PATCH" || req.Body["sizeGb"] != float64(500) || capped {
+		t.Fatalf("uncapped grow request: %v", req.Body)
 	}
 	grown, err := op.WaitVolume(ctx, fast)
 	if err != nil || grown.SizeGb != 500 {

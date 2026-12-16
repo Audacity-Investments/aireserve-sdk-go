@@ -55,8 +55,14 @@ for _, match := range result.Matches {
 }
 ```
 
-The search is read-only. A `nil` price or node count is unknown. In particular,
-`track_availability` is an option to set up a separate watch, not a reservation.
+`Search` is read-only. A `nil` `match.Price` or `match.AvailableNodes` means
+the value is unknown. When `match.Reason` is `track_availability`, the service
+recommends setting up a separate watch. Search creates no watch or reservation.
+
+For GPU writes, keep the `IdempotencyKey` on the operation handle. If the
+response is lost or the receipt is incomplete, use `errors.As` to get the sent
+key from `*aireserveruntime.GpuMutationError`. Retry only the identical request
+with that key, even when the SDK generated it.
 
 ---
 

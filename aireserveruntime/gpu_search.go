@@ -2,6 +2,7 @@ package aireserveruntime
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/Audacity-Investments/aireserve-sdk-go/aireserveruntime/types"
@@ -151,6 +152,18 @@ func (s *GpuOffersService) Search(ctx context.Context, input *GpuSelection) (*Gp
 	if (out.Coverage != "complete" && out.Coverage != "partial") || out.Matches == nil ||
 		out.Alternatives == nil || out.Excluded == nil || out.Facets.Environments == nil {
 		return nil, &types.SdkError{Message: "incomplete GPU offer search response"}
+	}
+	// JSON null decodes into a zero-valued match. The requested shape is
+	// required even when the available stock and price are both unknown.
+	for i := range out.Matches {
+		m := &out.Matches[i]
+		h := &m.Hardware
+		if m.Status == "" || m.Environment == "" || m.Deployment == "" || m.PurchasingModel == "" ||
+			h.Nodes <= 0 || h.GpusPerNode <= 0 || h.TotalGpus <= 0 || h.TotalGpus != h.Nodes*h.GpusPerNode ||
+			(m.AvailableNodes != nil && *m.AvailableNodes < 0) ||
+			(m.Price != nil && m.Price.TotalRunningUsdPerHour == "") {
+			return nil, &types.SdkError{Message: fmt.Sprintf("invalid GPU offer search match at index %d", i)}
+		}
 	}
 	return &out, nil
 }

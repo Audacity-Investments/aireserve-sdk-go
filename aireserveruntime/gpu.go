@@ -59,9 +59,25 @@ func newGpuService(c *Client) *GpuService {
 type gpuTransport struct{ client *Client }
 
 type acceptedOperation struct {
-	OperationID string `json:"operationId"`
-	ResourceID  string `json:"resourceId"`
+	OperationID    string  `json:"operationId"`
+	ResourceID     string  `json:"resourceId"`
+	Accepted       *bool   `json:"accepted"`
+	Status         *string `json:"status"`
+	IdempotencyKey string  `json:"-"`
 }
+
+// GpuMutationError preserves the sent key when the outcome of a write is
+// uncertain. Only replay the identical request, using this same key.
+type GpuMutationError struct {
+	IdempotencyKey string `json:"-"`
+	Err            error
+}
+
+func (e *GpuMutationError) Error() string {
+	return fmt.Sprintf("GPU mutation may already have been accepted; retry only with the same Idempotency-Key: %v", e.Err)
+}
+
+func (e *GpuMutationError) Unwrap() error { return e.Err }
 
 func newIdempotencyKey(prefix string) string {
 	var b [16]byte
@@ -114,6 +130,9 @@ func (t *gpuTransport) do(ctx context.Context, method, path string, body interfa
 		if readErr != nil {
 			return &types.SdkError{Message: "failed to read response body", Err: readErr, Retryable: true}
 		}
+		if idempotencyKey != "" && out != nil && resp.StatusCode != http.StatusAccepted {
+			return &types.SdkError{Message: fmt.Sprintf("expected a GPU mutation receipt (202), got HTTP %d", resp.StatusCode)}
+		}
 		if out != nil && len(respBody) > 0 {
 			if err := json.Unmarshal(respBody, out); err != nil {
 				return &types.SdkError{Message: "failed to decode response body", Err: err}
@@ -131,17 +150,72 @@ func (t *gpuTransport) get(ctx context.Context, path string, out interface{}) er
 	return t.do(ctx, http.MethodGet, path, nil, "", out)
 }
 
+// Resource lists promise every row. Fail without partial results if the
+// server cycles, keeps issuing new cursors indefinitely, or loses a page.
+const gpuListPageLimit = 1000
+
+func listGpuResources[T any](ctx context.Context, t *gpuTransport, path string) ([]T, error) {
+	rows := make([]T, 0)
+	seen := make(map[string]bool)
+	next := path
+	for range gpuListPageLimit {
+		var page struct {
+			Data       []T    `json:"data"`
+			NextCursor string `json:"nextCursor"`
+		}
+		if err := t.get(ctx, next, &page); err != nil {
+			return nil, err
+		}
+		if page.Data == nil {
+			return nil, &types.SdkError{Message: "incomplete GPU list page: missing data array"}
+		}
+		rows = append(rows, page.Data...)
+		cursor := page.NextCursor
+		if cursor == "" {
+			return rows, nil
+		}
+		if seen[cursor] || strings.TrimSpace(cursor) == "" {
+			return nil, &types.SdkError{Message: "invalid or repeated GPU list cursor"}
+		}
+		seen[cursor] = true
+		next = path + "?cursor=" + url.QueryEscape(cursor)
+	}
+	return nil, &types.SdkError{Message: "GPU list exceeded page limit"}
+}
+
 var gpuIntentKey = regexp.MustCompile(`^[A-Za-z0-9:_-]{8,180}$`)
 
-func (t *gpuTransport) mutate(ctx context.Context, method, path string, body interface{}, key, prefix string) (*acceptedOperation, error) {
+// submit sends a mutation once. A nil receipt means the caller needs only
+// the HTTP outcome (SSH key revocation), not a resource or operation ID.
+func (t *gpuTransport) submit(ctx context.Context, method, path string, body interface{}, key, prefix string, receipt *acceptedOperation) error {
 	if key == "" {
 		key = newIdempotencyKey(prefix)
 	} else if !gpuIntentKey.MatchString(key) {
-		return nil, &types.SdkError{Message: "GPU idempotency key must contain 8–180 letters, digits, colons, underscores or hyphens"}
+		return &types.SdkError{Message: "GPU idempotency key must contain 8–180 letters, digits, colons, underscores or hyphens"}
 	}
+	var out any
+	if receipt != nil {
+		receipt.IdempotencyKey = key
+		out = receipt
+	}
+	err := t.do(ctx, method, path, body, key, out)
+	if err == nil && receipt != nil && (strings.TrimSpace(receipt.ResourceID) == "" ||
+		(receipt.Accepted != nil && !*receipt.Accepted) || (receipt.Status != nil && *receipt.Status != "accepted")) {
+		err = &types.SdkError{Message: "invalid GPU mutation receipt: expected an accepted resourceId"}
+	}
+	if _, ok := err.(*types.SdkError); ok {
+		return &GpuMutationError{IdempotencyKey: key, Err: err}
+	}
+	return err
+}
+
+func (t *gpuTransport) mutate(ctx context.Context, method, path string, body interface{}, key, prefix string) (*acceptedOperation, error) {
 	var out acceptedOperation
-	if err := t.do(ctx, method, path, body, key, &out); err != nil {
+	if err := t.submit(ctx, method, path, body, key, prefix, &out); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(out.OperationID) == "" {
+		return nil, &GpuMutationError{IdempotencyKey: out.IdempotencyKey, Err: &types.SdkError{Message: "invalid GPU mutation receipt: missing operationId"}}
 	}
 	return &out, nil
 }
@@ -165,15 +239,16 @@ var defaultPollMs = map[gpuResource]int64{resourceInstances: 1_000, resourceClus
 
 // GpuOperation is the handle for an accepted asynchronous mutation (202).
 type GpuOperation struct {
-	ID         string
-	ResourceID string
-	t          *gpuTransport
-	resource   gpuResource
-	deleted    bool
+	ID             string
+	ResourceID     string
+	IdempotencyKey string `json:"-"`
+	t              *gpuTransport
+	resource       gpuResource
+	deleted        bool
 }
 
 func (t *gpuTransport) operation(a *acceptedOperation, resource gpuResource, deleted bool) *GpuOperation {
-	return &GpuOperation{ID: a.OperationID, ResourceID: a.ResourceID, t: t, resource: resource, deleted: deleted}
+	return &GpuOperation{ID: a.OperationID, ResourceID: a.ResourceID, IdempotencyKey: a.IdempotencyKey, t: t, resource: resource, deleted: deleted}
 }
 
 // A wait is one budget for all requests (including retries), sleeps and the
@@ -244,93 +319,77 @@ func (t *gpuTransport) poll(ctx context.Context, operationID string, pollMs int6
 	return nil, ctx.Err()
 }
 
-func (op *GpuOperation) waitRaw(ctx context.Context, opts *WaitOptions, out interface{}) error {
-	_, err := op.t.wait(ctx, op.ID, op.resource, opts, func(ctx context.Context) error {
-		return op.readResource(ctx, out)
-	})
+func (op *GpuOperation) waitFor(ctx context.Context, opts *WaitOptions, want gpuResource, read func(context.Context) error) error {
+	if op.resource != want {
+		return &types.SdkError{Message: fmt.Sprintf("cannot wait for %s on a GPU operation for %s", want, op.resource)}
+	}
+	if op.deleted {
+		read = nil
+	}
+	_, err := op.t.wait(ctx, op.ID, op.resource, opts, read)
 	return err
 }
 
-func (op *GpuOperation) readResource(ctx context.Context, out interface{}) error {
-	if op.deleted || out == nil {
-		return nil
+func waitGpuResource[T any](ctx context.Context, op *GpuOperation, opts *WaitOptions, kind gpuResource) (*T, error) {
+	var out T
+	err := op.waitFor(ctx, opts, kind, func(ctx context.Context) error {
+		return op.t.get(ctx, fmt.Sprintf("/v1/gpu/%s/%s", kind, op.ResourceID), &out)
+	})
+	if err != nil || op.deleted {
+		return nil, err
 	}
-	if op.resource == resourceRegistries {
-		var list struct {
-			Data []GpuRegistryCredential `json:"data"`
-		}
-		if err := op.t.get(ctx, "/v1/gpu/registries", &list); err != nil {
-			return err
-		}
-		for _, row := range list.Data {
-			if row.ID == op.ResourceID {
-				*(out.(*GpuRegistryCredential)) = row
-				return nil
-			}
-		}
-		return nil
-	}
-	return op.t.get(ctx, fmt.Sprintf("/v1/gpu/%s/%s", op.resource, op.ResourceID), out)
+	return &out, nil
 }
 
 // Wait polls until the operation is terminal and returns the instance.
 // Failed/cancelled → *types.OperationFailedError; elapsed → *types.OperationTimeoutError.
 func (op *GpuOperation) Wait(ctx context.Context, opts *WaitOptions) (*GpuInstance, error) {
-	var out GpuInstance
-	if err := op.waitRaw(ctx, opts, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return waitGpuResource[GpuInstance](ctx, op, opts, resourceInstances)
 }
 
 // WaitCluster is Wait for a cluster operation.
 func (op *GpuOperation) WaitCluster(ctx context.Context, opts *WaitOptions) (*GpuCluster, error) {
-	var out GpuCluster
-	if err := op.waitRaw(ctx, opts, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return waitGpuResource[GpuCluster](ctx, op, opts, resourceClusters)
 }
 
 // WaitVolume is Wait for a volume operation; nil after a delete.
 func (op *GpuOperation) WaitVolume(ctx context.Context, opts *WaitOptions) (*GpuVolume, error) {
-	var out GpuVolume
-	if err := op.waitRaw(ctx, opts, &out); err != nil {
-		return nil, err
-	}
-	if op.deleted {
-		return nil, nil
-	}
-	return &out, nil
+	return waitGpuResource[GpuVolume](ctx, op, opts, resourceVolumes)
 }
 
 // WaitTemplate is Wait for a template operation; nil after a delete.
 func (op *GpuOperation) WaitTemplate(ctx context.Context, opts *WaitOptions) (*GpuTemplate, error) {
-	var out GpuTemplate
-	if err := op.waitRaw(ctx, opts, &out); err != nil {
-		return nil, err
-	}
-	if op.deleted {
-		return nil, nil
-	}
-	return &out, nil
+	return waitGpuResource[GpuTemplate](ctx, op, opts, resourceTemplates)
 }
 
 // WaitRegistry is Wait for a registry-credential operation; nil after a delete.
 func (op *GpuOperation) WaitRegistry(ctx context.Context, opts *WaitOptions) (*GpuRegistryCredential, error) {
-	var out GpuRegistryCredential
-	if err := op.waitRaw(ctx, opts, &out); err != nil {
+	var out *GpuRegistryCredential
+	err := op.waitFor(ctx, opts, resourceRegistries, func(ctx context.Context) error {
+		rows, err := listGpuResources[GpuRegistryCredential](ctx, op.t, "/v1/gpu/registries")
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row.ID == op.ResourceID {
+				out = &row
+				return nil
+			}
+		}
+		return &types.ResourceNotFoundException{APIError: types.APIError{
+			Message: "registry credential not found after GPU operation succeeded", ErrorCode: "not_found", StatusCode: http.StatusNotFound,
+		}}
+	})
+	if err != nil {
 		return nil, err
 	}
-	if op.deleted || out.ID == "" {
-		return nil, nil
-	}
-	return &out, nil
+	return out, nil
 }
 
-// WaitDone polls until terminal and discards the resource (delete operations).
+// WaitDone polls any operation until terminal without reading the resource.
 func (op *GpuOperation) WaitDone(ctx context.Context, opts *WaitOptions) error {
-	return op.waitRaw(ctx, opts, nil)
+	_, err := op.t.wait(ctx, op.ID, op.resource, opts, nil)
+	return err
 }
 
 // GpuOperationsService reads or waits on any accepted mutation by id.
@@ -414,6 +473,7 @@ func (t *gpuTransport) followLogs(ctx context.Context, path string) (*LogStream,
 	go func() {
 		defer close(s.done)
 		defer close(s.events)
+		defer cancel()
 		lastEventID := ""
 		for {
 			retryMs, err := t.logWindow(sctx, path, lastEventID, &lastEventID, s.events)
@@ -441,6 +501,16 @@ func (t *gpuTransport) followLogs(ctx context.Context, path string) (*LogStream,
 
 // logWindow reads one relay window; returns the `retry:` hint (ms) or -1 for a clean end.
 func (t *gpuTransport) logWindow(ctx context.Context, path, lastEventID string, cursor *string, out chan<- GpuLogEvent) (int, error) {
+	// Each reconnect gets its own opening budget. A context deadline or
+	// http.Client.Timeout would also cut off the live SSE body.
+	var headerTimer *time.Timer
+	if timeout := t.client.options.Timeout; timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		headerTimer = time.AfterFunc(timeout, cancel)
+		defer headerTimer.Stop()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.client.options.BaseURL+path, nil)
 	if err != nil {
 		return -1, &types.SdkError{Message: "failed to create HTTP request", Err: err}
@@ -452,13 +522,18 @@ func (t *gpuTransport) logWindow(ctx context.Context, path, lastEventID string, 
 		req.Header.Set("Last-Event-ID", lastEventID)
 	}
 	resp, err := t.client.httpClient.Do(req)
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			return -1, parseErrorBody(body, resp.StatusCode, resp.Header)
+		}
+	}
+	if headerTimer != nil && !headerTimer.Stop() {
+		return -1, &types.SdkError{Message: "timed out opening GPU log stream", Err: context.DeadlineExceeded, Retryable: true}
+	}
 	if err != nil {
 		return -1, &types.SdkError{Message: "HTTP request failed", Err: err, Retryable: true}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return -1, parseErrorBody(body, resp.StatusCode, resp.Header)
 	}
 	retryMs := -1
 	reader := bufio.NewReader(resp.Body)
@@ -469,9 +544,12 @@ func (t *gpuTransport) logWindow(ctx context.Context, path, lastEventID string, 
 			return nil
 		}
 		var payload struct {
-			TS, Source, Line, Code string
+			TS, Source, Code string
+			Line             *string
 		}
-		_ = json.Unmarshal([]byte(strings.Join(data, "\n")), &payload)
+		if err := json.Unmarshal([]byte(strings.Join(data, "\n")), &payload); err != nil {
+			return streamError("invalid GPU log frame", err)
+		}
 		data = data[:0]
 		typ, id := eventType, eventID
 		eventType, eventID = "message", ""
@@ -482,12 +560,16 @@ func (t *gpuTransport) logWindow(ctx context.Context, path, lastEventID string, 
 			}
 			return &types.ModelStreamErrorException{ModelErrorException: types.ModelErrorException{APIError: types.APIError{Message: code, ErrorCode: code}}}
 		}
-		if id != "" {
-			*cursor = id
+		if payload.Line == nil {
+			return streamError("GPU log frame is missing a string line", nil)
 		}
 		select {
-		case out <- GpuLogEvent{Timestamp: payload.TS, Source: payload.Source, Line: payload.Line, EventID: id}:
+		case out <- GpuLogEvent{Timestamp: payload.TS, Source: payload.Source, Line: *payload.Line, EventID: id}:
+			if id != "" {
+				*cursor = id
+			}
 		case <-ctx.Done():
+			return ctx.Err()
 		}
 		return nil
 	}
@@ -504,7 +586,7 @@ func (t *gpuTransport) logWindow(ctx context.Context, path, lastEventID string, 
 		case strings.HasPrefix(line, "event:"):
 			eventType = strings.TrimSpace(line[6:])
 		case strings.HasPrefix(line, "data:"):
-			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line[5:], " "), ""))
+			data = append(data, strings.TrimPrefix(line[5:], " "))
 		case strings.HasPrefix(line, "retry:"):
 			if ms, err := strconv.Atoi(strings.TrimSpace(line[6:])); err == nil {
 				retryMs = ms
@@ -604,13 +686,7 @@ func (s *GpuInstancesService) Launch(ctx context.Context, input *InstanceRequest
 
 // List returns every instance on the organization, including terminated ones.
 func (s *GpuInstancesService) List(ctx context.Context) ([]GpuInstance, error) {
-	var out struct {
-		Data []GpuInstance `json:"data"`
-	}
-	if err := s.t.get(ctx, "/v1/gpu/instances", &out); err != nil {
-		return nil, err
-	}
-	return out.Data, nil
+	return listGpuResources[GpuInstance](ctx, s.t, "/v1/gpu/instances")
 }
 
 // Get reads one instance.
@@ -729,13 +805,7 @@ func (s *GpuClustersService) Launch(ctx context.Context, input *ClusterRequest) 
 
 // List returns every cluster, newest first, including terminated ones.
 func (s *GpuClustersService) List(ctx context.Context) ([]GpuCluster, error) {
-	var out struct {
-		Data []GpuCluster `json:"data"`
-	}
-	if err := s.t.get(ctx, "/v1/gpu/clusters", &out); err != nil {
-		return nil, err
-	}
-	return out.Data, nil
+	return listGpuResources[GpuCluster](ctx, s.t, "/v1/gpu/clusters")
 }
 
 // Get reads one cluster with its nodes.
@@ -820,13 +890,7 @@ func (s *GpuVolumesService) Create(ctx context.Context, input *CreateVolumeInput
 
 // List returns every volume on the organization.
 func (s *GpuVolumesService) List(ctx context.Context) ([]GpuVolume, error) {
-	var out struct {
-		Data []GpuVolume `json:"data"`
-	}
-	if err := s.t.get(ctx, "/v1/gpu/volumes", &out); err != nil {
-		return nil, err
-	}
-	return out.Data, nil
+	return listGpuResources[GpuVolume](ctx, s.t, "/v1/gpu/volumes")
 }
 
 // Get reads one volume.
@@ -870,37 +934,33 @@ type GpuSshKeysService struct{ t *gpuTransport }
 // Add registers a public key and returns it.
 func (s *GpuSshKeysService) Add(ctx context.Context, name, publicKey string, idempotencyKey *string) (*GpuSSHKey, error) {
 	body := map[string]string{"name": name, "publicKey": publicKey}
-	accepted, err := s.t.mutate(ctx, http.MethodPost, "/v1/gpu/ssh-keys", body, deref(idempotencyKey), "sdk-ssh-key-add")
-	if err != nil {
+	var accepted acceptedOperation
+	if err := s.t.submit(ctx, http.MethodPost, "/v1/gpu/ssh-keys", body, deref(idempotencyKey), "sdk-ssh-key-add", &accepted); err != nil {
 		return nil, err
 	}
 	keys, err := s.List(ctx)
 	if err != nil {
-		return nil, err
+		return nil, &GpuMutationError{IdempotencyKey: accepted.IdempotencyKey, Err: err}
 	}
 	for i := range keys {
 		if keys[i].ID == accepted.ResourceID {
 			return &keys[i], nil
 		}
 	}
-	return nil, &types.SdkError{Message: "SSH key was accepted but is not listed yet", Retryable: true}
+	return nil, &GpuMutationError{
+		IdempotencyKey: accepted.IdempotencyKey,
+		Err:            &types.SdkError{Message: "SSH key was accepted but is not listed yet", Retryable: true},
+	}
 }
 
 // List returns the organization's keys.
 func (s *GpuSshKeysService) List(ctx context.Context) ([]GpuSSHKey, error) {
-	var out struct {
-		Data []GpuSSHKey `json:"data"`
-	}
-	if err := s.t.get(ctx, "/v1/gpu/ssh-keys", &out); err != nil {
-		return nil, err
-	}
-	return out.Data, nil
+	return listGpuResources[GpuSSHKey](ctx, s.t, "/v1/gpu/ssh-keys")
 }
 
 // Revoke removes a key from future starts and launches.
 func (s *GpuSshKeysService) Revoke(ctx context.Context, keyID string, idempotencyKey *string) error {
-	_, err := s.t.mutate(ctx, http.MethodDelete, "/v1/gpu/ssh-keys/"+keyID, nil, deref(idempotencyKey), "sdk-ssh-key-revoke")
-	return err
+	return s.t.submit(ctx, http.MethodDelete, "/v1/gpu/ssh-keys/"+keyID, nil, deref(idempotencyKey), "sdk-ssh-key-revoke", nil)
 }
 
 // GpuRegistriesService is /v1/gpu/registries. Secrets are write-only.
@@ -908,6 +968,9 @@ type GpuRegistriesService struct{ t *gpuTransport }
 
 // Add stores a credential; WaitRegistry returns it.
 func (s *GpuRegistriesService) Add(ctx context.Context, input *AddRegistryInput) (*GpuOperation, error) {
+	if input == nil {
+		return nil, &types.SdkError{Message: "registry add needs a credential"}
+	}
 	accepted, err := s.t.mutate(ctx, http.MethodPost, "/v1/gpu/registries", input, input.IdempotencyKey, "sdk-registry-add")
 	if err != nil {
 		return nil, err
@@ -917,13 +980,7 @@ func (s *GpuRegistriesService) Add(ctx context.Context, input *AddRegistryInput)
 
 // List returns credential metadata.
 func (s *GpuRegistriesService) List(ctx context.Context) ([]GpuRegistryCredential, error) {
-	var out struct {
-		Data []GpuRegistryCredential `json:"data"`
-	}
-	if err := s.t.get(ctx, "/v1/gpu/registries", &out); err != nil {
-		return nil, err
-	}
-	return out.Data, nil
+	return listGpuResources[GpuRegistryCredential](ctx, s.t, "/v1/gpu/registries")
 }
 
 // Rotate replaces the secret (and optionally the username) in place.
@@ -970,13 +1027,7 @@ func (s *GpuTemplatesService) Create(ctx context.Context, input *TemplateInput) 
 
 // List returns curated plus private templates.
 func (s *GpuTemplatesService) List(ctx context.Context) ([]GpuTemplate, error) {
-	var out struct {
-		Data []GpuTemplate `json:"data"`
-	}
-	if err := s.t.get(ctx, "/v1/gpu/templates", &out); err != nil {
-		return nil, err
-	}
-	return out.Data, nil
+	return listGpuResources[GpuTemplate](ctx, s.t, "/v1/gpu/templates")
 }
 
 // Get reads one template.
@@ -988,12 +1039,29 @@ func (s *GpuTemplatesService) Get(ctx context.Context, templateID string) (*GpuT
 	return &out, nil
 }
 
-// Update patches a private template (at least one field).
+// Update patches a private template (at least one field). For Env, Ports and
+// DockerStartCmd, nil leaves the field alone and an empty collection clears it.
 func (s *GpuTemplatesService) Update(ctx context.Context, templateID string, input *TemplateInput) (*GpuOperation, error) {
 	if input == nil || (input.Name == "" && input.ImageName == "" && input.ContainerDiskGb == 0 && input.Env == nil && input.Ports == nil && input.DockerStartCmd == nil && input.IsActive == nil) {
 		return nil, &types.SdkError{Message: "template update needs at least one field"}
 	}
-	accepted, err := s.t.mutate(ctx, http.MethodPatch, "/v1/gpu/templates/"+templateID, input, input.IdempotencyKey, "sdk-template-update")
+	// Override the create shape's omitempty collections for PATCH only.
+	body := struct {
+		*TemplateInput
+		Env            *map[string]string `json:"env,omitempty"`
+		Ports          *[]GpuPort         `json:"ports,omitempty"`
+		DockerStartCmd *[]string          `json:"dockerStartCmd,omitempty"`
+	}{TemplateInput: input}
+	if input.Env != nil {
+		body.Env = &input.Env
+	}
+	if input.Ports != nil {
+		body.Ports = &input.Ports
+	}
+	if input.DockerStartCmd != nil {
+		body.DockerStartCmd = &input.DockerStartCmd
+	}
+	accepted, err := s.t.mutate(ctx, http.MethodPatch, "/v1/gpu/templates/"+templateID, &body, input.IdempotencyKey, "sdk-template-update")
 	if err != nil {
 		return nil, err
 	}
