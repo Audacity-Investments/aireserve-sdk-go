@@ -176,14 +176,43 @@ func (t *gpuTransport) operation(a *acceptedOperation, resource gpuResource, del
 	return &GpuOperation{ID: a.OperationID, ResourceID: a.ResourceID, t: t, resource: resource, deleted: deleted}
 }
 
+// A wait is one budget for all requests (including retries), sleeps and the
+// final resource read. Keep cancellation by the caller distinct from expiry.
+func (t *gpuTransport) wait(ctx context.Context, operationID string, resource gpuResource, opts *WaitOptions, read func(context.Context) error) (*GpuOperationRecord, error) {
+	timeoutMs, pollMs := defaultWaitMs[resource], defaultPollMs[resource]
+	if opts != nil {
+		if opts.Timeout > 0 {
+			timeoutMs = opts.Timeout
+		}
+		if opts.PollInterval > 0 {
+			pollMs = opts.PollInterval
+		}
+	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	expired := &types.OperationTimeoutError{OperationID: operationID, Timeout: timeout.String()}
+	bounded, cancel := context.WithTimeoutCause(ctx, timeout, expired)
+	defer cancel()
+
+	record, err := t.poll(bounded, operationID, pollMs)
+	if err == nil && read != nil && bounded.Err() == nil {
+		err = read(bounded)
+	}
+	if cause := context.Cause(bounded); cause != nil {
+		return nil, cause
+	}
+	if err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
 // poll polls GET /v1/gpu/operations/{id} until terminal (backoff ×1.5 capped at 5 s).
-func (t *gpuTransport) poll(ctx context.Context, operationID string, timeoutMs, pollMs int64) (*GpuOperationRecord, error) {
-	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+func (t *gpuTransport) poll(ctx context.Context, operationID string, pollMs int64) (*GpuOperationRecord, error) {
 	delay := time.Duration(pollMs) * time.Millisecond
 	if delay < 10*time.Millisecond {
 		delay = 10 * time.Millisecond
 	}
-	for time.Now().Before(deadline) {
+	for ctx.Err() == nil {
 		var record GpuOperationRecord
 		if err := t.get(ctx, "/v1/gpu/operations/"+operationID, &record); err != nil {
 			return nil, err
@@ -212,22 +241,17 @@ func (t *gpuTransport) poll(ctx context.Context, operationID string, timeoutMs, 
 			delay = 5 * time.Second
 		}
 	}
-	return nil, &types.OperationTimeoutError{OperationID: operationID, Timeout: (time.Duration(timeoutMs) * time.Millisecond).String()}
+	return nil, ctx.Err()
 }
 
 func (op *GpuOperation) waitRaw(ctx context.Context, opts *WaitOptions, out interface{}) error {
-	timeout, poll := defaultWaitMs[op.resource], defaultPollMs[op.resource]
-	if opts != nil {
-		if opts.Timeout > 0 {
-			timeout = opts.Timeout
-		}
-		if opts.PollInterval > 0 {
-			poll = opts.PollInterval
-		}
-	}
-	if _, err := op.t.poll(ctx, op.ID, timeout, poll); err != nil {
-		return err
-	}
+	_, err := op.t.wait(ctx, op.ID, op.resource, opts, func(ctx context.Context) error {
+		return op.readResource(ctx, out)
+	})
+	return err
+}
+
+func (op *GpuOperation) readResource(ctx context.Context, out interface{}) error {
 	if op.deleted || out == nil {
 		return nil
 	}
@@ -323,16 +347,7 @@ func (s *GpuOperationsService) Get(ctx context.Context, operationID string) (*Gp
 
 // Wait polls until terminal and returns the record.
 func (s *GpuOperationsService) Wait(ctx context.Context, operationID string, opts *WaitOptions) (*GpuOperationRecord, error) {
-	timeout, poll := int64(600_000), int64(1_000)
-	if opts != nil {
-		if opts.Timeout > 0 {
-			timeout = opts.Timeout
-		}
-		if opts.PollInterval > 0 {
-			poll = opts.PollInterval
-		}
-	}
-	return s.t.poll(ctx, operationID, timeout, poll)
+	return s.t.wait(ctx, operationID, resourceInstances, opts, nil)
 }
 
 // ---------------------------------------------------------------------------

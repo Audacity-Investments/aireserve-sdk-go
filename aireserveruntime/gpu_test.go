@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Audacity-Investments/aireserve-sdk-go/aireserveruntime"
 	"github.com/Audacity-Investments/aireserve-sdk-go/aireserveruntime/types"
@@ -288,6 +289,58 @@ func TestGpuWaitFollowsTheOperationThenReadsTheResource(t *testing.T) {
 	var failed *types.OperationFailedError
 	if !errors.As(err, &failed) || failed.Failure == nil || failed.Failure.Actor != "provider" || failed.Message != "cannot grow" {
 		t.Fatalf("failure: %#v", err)
+	}
+}
+
+func TestGpuWaitBudgetCoversEveryReadAndBackoff(t *testing.T) {
+	for _, stage := range []string{"poll", "sleep", "resource"} {
+		t.Run(stage, func(t *testing.T) {
+			// Stop the handler when the request's own deadline cuts it off.
+			slow := func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+					gpuJSON(200, map[string]string{"status": "succeeded"})(w, r)
+				}
+			}
+			poll := gpuJSON(200, map[string]string{"status": "succeeded"})
+			if stage == "poll" {
+				poll = slow
+			} else if stage == "sleep" {
+				poll = gpuJSON(200, map[string]string{"status": "in_progress"})
+			}
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"POST /v1/gpu/instances":      gpuJSON(202, map[string]string{"operationId": "op-w", "resourceId": "i-w"}),
+				"GET /v1/gpu/operations/op-w": poll,
+				"GET /v1/gpu/instances/i-w":   slow,
+			})
+			ctx := context.Background()
+			op, err := client.Gpu.Instances.Launch(ctx, &aireserveruntime.InstanceRequest{QuoteID: "q"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			opts := &aireserveruntime.WaitOptions{Timeout: 120, PollInterval: 3000}
+			if stage == "resource" {
+				_, err = op.Wait(ctx, opts)
+			} else {
+				_, err = client.Gpu.Operations.Wait(ctx, op.ID, opts)
+			}
+			var timeout *types.OperationTimeoutError
+			if !errors.As(err, &timeout) || timeout.OperationID != op.ID || time.Since(start) >= time.Second {
+				t.Fatalf("wait spent %s and returned %v", time.Since(start), err)
+			}
+		})
+	}
+}
+
+func TestGpuWaitKeepsCallerCancellation(t *testing.T) {
+	client, _ := newRouteServer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := client.Gpu.Operations.Wait(ctx, "op-w", nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller cancellation became %v", err)
 	}
 }
 
