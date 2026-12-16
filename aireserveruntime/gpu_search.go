@@ -2,6 +2,7 @@ package aireserveruntime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -188,21 +189,73 @@ func (m *GpuSearchMatch) matchesFamily(requested string) bool {
 		(*m.Accelerator == "H200_141GB" && matches("H200 SXM"))
 }
 
-var gpuSearchUSD = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{6}$`)
+var (
+	gpuSearchUSD    = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{6}$`)
+	gpuSearchBudget = regexp.MustCompile(`^[0-9]{1,7}(\.[0-9]{1,6})?$`)
+)
 
-func (m *GpuSearchMatch) validPrice() bool {
-	p := m.Price
-	if p == nil {
-		return m.Status != "available"
+// A null JSON value leaves a previously decoded Go string untouched. Decode
+// each supplied optional rate from its final raw value, not that stale string.
+func validOptionalRate(raw json.RawMessage, pattern *regexp.Regexp) bool {
+	if raw == nil {
+		return true
 	}
-	for _, rate := range []string{p.ComputeUsdPerHour, p.BootAndNetworkUsdPerHour, p.StorageUsdPerHour,
-		p.TotalRunningUsdPerHour, p.AfterTerminateUsdPerHour, p.PerGpuUsdPerHour} {
-		if !gpuSearchUSD.MatchString(rate) {
-			return false
+	var value *string
+	return json.Unmarshal(raw, &value) == nil && value != nil && pattern.MatchString(*value)
+}
+
+// UnmarshalJSON checks price field presence before Go's zero values can
+// turn a missing minimum into zero or a missing powered-off rate into null.
+// Keep the public field types and preserve an explicitly unpriced watch.
+func (m *GpuSearchMatch) UnmarshalJSON(data []byte) error {
+	type match GpuSearchMatch
+	var wire struct {
+		match
+		Price json.RawMessage `json:"price"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if len(wire.Price) == 0 {
+		return fmt.Errorf("missing GPU search price")
+	}
+	if err := json.Unmarshal(wire.Price, &wire.match.Price); err != nil {
+		return err
+	}
+	if p := wire.match.Price; p != nil {
+		var fields struct {
+			Compute    *string         `json:"computeUsdPerHour"`
+			Boot       *string         `json:"bootAndNetworkUsdPerHour"`
+			Storage    *string         `json:"storageUsdPerHour"`
+			Running    *string         `json:"totalRunningUsdPerHour"`
+			Retained   *string         `json:"afterTerminateUsdPerHour"`
+			PerGPU     *string         `json:"perGpuUsdPerHour"`
+			Minimum    *int            `json:"minimumBillingSeconds"`
+			PoweredOff json.RawMessage `json:"poweredOffUsdPerHour"`
+			Egress     json.RawMessage `json:"egressUsdPerGb"`
+			Ceiling    json.RawMessage `json:"maxHourlyPrice"`
+		}
+		if err := json.Unmarshal(wire.Price, &fields); err != nil {
+			return err
+		}
+		for _, rate := range []*string{fields.Compute, fields.Boot, fields.Storage, fields.Running, fields.Retained, fields.PerGPU} {
+			if rate == nil || !gpuSearchUSD.MatchString(*rate) {
+				return fmt.Errorf("invalid GPU search rate")
+			}
+		}
+		if fields.Minimum == nil || *fields.Minimum < 0 || fields.PoweredOff == nil ||
+			(p.PoweredOffUsdPerHour != nil && !gpuSearchUSD.MatchString(*p.PoweredOffUsdPerHour)) {
+			return fmt.Errorf("incomplete GPU search billing terms")
+		}
+		if !validOptionalRate(fields.Egress, gpuSearchUSD) {
+			return fmt.Errorf("invalid GPU search egress rate")
+		}
+		if !validOptionalRate(fields.Ceiling, gpuSearchBudget) || (fields.Ceiling != nil && strings.Trim(p.MaxHourlyPrice, "0.") == "") {
+			return fmt.Errorf("invalid GPU search price ceiling")
 		}
 	}
-	return p.MinimumBillingSeconds >= 0 && (p.PoweredOffUsdPerHour == nil || gpuSearchUSD.MatchString(*p.PoweredOffUsdPerHour)) &&
-		(m.Status != "available" || strings.Trim(p.TotalRunningUsdPerHour, "0.") != "")
+	*m = GpuSearchMatch(wire.match)
+	return nil
 }
 
 // Only alternatives may change the requested shape. RDMA is a family of
@@ -230,5 +283,6 @@ func (m *GpuSearchMatch) validFor(s *GpuSelection) bool {
 		h.TotalGpus <= 0 || h.TotalGpus%h.Nodes != 0 || h.TotalGpus/h.Nodes != h.GpusPerNode {
 		return false
 	}
-	return (m.AvailableNodes == nil || *m.AvailableNodes >= 0) && m.validPrice()
+	return (m.AvailableNodes == nil || *m.AvailableNodes >= 0) &&
+		(m.Status != "available" || (m.Price != nil && strings.Trim(m.Price.TotalRunningUsdPerHour, "0.") != ""))
 }
