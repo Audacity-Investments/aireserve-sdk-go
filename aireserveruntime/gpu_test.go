@@ -77,6 +77,81 @@ func (rs *routeServer) last() seenRequest {
 	return rs.requests[len(rs.requests)-1]
 }
 
+func TestGpuOfferSearchUsesTheFullTopology(t *testing.T) {
+	client, rs, _ := replayServer(t, loadScenarios(t, "physical-b300-review"))
+	input := &aireserveruntime.GpuSelection{
+		Environment: "bare_metal", Deployment: "cluster", PurchasingModel: "on_demand",
+		AcceleratorFamily: "B300", Nodes: 8, GpusPerNode: 8, Interconnect: "infiniband",
+	}
+	result, err := client.Gpu.Offers.Search(context.Background(), input)
+	if err != nil || result.Coverage != "complete" || len(result.Matches) != 1 {
+		t.Fatalf("search: %v %+v", err, result)
+	}
+	row := result.Matches[0]
+	if row.Hardware.TotalGpus != 64 || row.Network.Scope != "single_fabric" ||
+		row.Reason != "track_availability" || row.Price != nil || row.AvailableNodes != nil {
+		t.Fatalf("the watch must not claim capacity or a price: %+v", row)
+	}
+	req := rs.last()
+	if req.Method != "POST" || req.Path != "/v1/gpu/offers/search" || req.Headers.Get("Idempotency-Key") != "" ||
+		req.Body["nodes"] != float64(8) || req.Body["gpusPerNode"] != float64(8) || req.Body["interconnect"] != "infiniband" {
+		t.Fatalf("incorrect read-only search: %s %s %v", req.Method, req.Path, req.Body)
+	}
+}
+
+func TestGpuSearchRefusesIncompleteResult(t *testing.T) {
+	client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{"matches": []any{}}),
+	})
+	if _, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{}); err == nil {
+		t.Fatal("malformed inventory is not an empty market")
+	}
+}
+
+func TestGpuPlacementPreservesHardwareAndCapabilities(t *testing.T) {
+	client, rs := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /v1/gpu/instances/quote": gpuJSON(200, map[string]any{
+			"quoteId": "quote", "runtime": map[string]string{"image": "example/pytorch:2.8"},
+			"host":         map[string]float64{"cpuCores": 7.68},
+			"capabilities": map[string]bool{"exec": false, "metrics": true, "growable": true},
+		}),
+	})
+	q, err := client.Gpu.Instances.Quote(context.Background(), &aireserveruntime.InstanceRequest{
+		Accelerator: "A100_40GB", Storage: &aireserveruntime.GpuStorageRequest{PersistentGb: 100, Growable: true},
+	})
+	if err != nil || q.Host == nil || q.Host.CPUCores == nil || *q.Host.CPUCores != 7.68 ||
+		q.Runtime.Image != "example/pytorch:2.8" || q.Capabilities.Exec || !q.Capabilities.Metrics || !q.Capabilities.Growable {
+		t.Fatalf("missing placement details: %v %+v", err, q)
+	}
+	if storage, ok := rs.last().Body["storage"].(map[string]any); !ok || storage["growable"] != true {
+		t.Fatal("the quote lost the growth requirement")
+	}
+}
+
+func TestGpuInventoryPreservesUnknownCountsAndMeteredUsage(t *testing.T) {
+	client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"GET /v1/gpu/offers": gpuJSON(200, map[string]any{"data": []any{map[string]any{
+			"host":        map[string]any{"cpuCores": map[string]float64{"min": 7.68, "max": 32}},
+			"priceLadder": []any{map[string]any{"usdPerHour": "4.288888", "units": nil}},
+		}}}),
+		"GET /v1/gpu/instances/i": gpuJSON(200, map[string]any{
+			"billing": map[string]any{"meteredUsd": "0.100001", "billedSeconds": 58},
+			"readyAt": "2026-11-09T12:30:00Z",
+			"failure": map[string]string{"code": "no_capacity", "next": "Change the region."},
+		}),
+	})
+	offers, err := client.Gpu.Offers.List(context.Background(), nil)
+	if err != nil || len(offers) != 1 || offers[0].Host == nil || offers[0].Host.CPUCores == nil ||
+		offers[0].Host.CPUCores.Min != 7.68 || len(offers[0].PriceLadder) != 1 || offers[0].PriceLadder[0].Units != nil {
+		t.Fatalf("incomplete inventory: %v %+v", err, offers)
+	}
+	row, err := client.Gpu.Instances.Get(context.Background(), "i")
+	if err != nil || row.Billing == nil || row.Billing.MeteredUsd != "0.100001" || row.Billing.BilledSeconds != 58 ||
+		row.ReadyAt == nil || row.TerminatedAt != nil || row.Failure == nil || row.Failure.Code != "no_capacity" {
+		t.Fatalf("incomplete instance: %v %+v", err, row)
+	}
+}
+
 func TestGpuLaunchIsProviderHiddenAndIdempotent(t *testing.T) {
 	client, rs := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
 		"POST /v1/gpu/instances": gpuJSON(202, map[string]string{"operationId": "op-1", "resourceId": "i-1"}),

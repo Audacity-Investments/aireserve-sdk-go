@@ -38,6 +38,26 @@ immediately, before any network call.
 The legacy `AUDACITY_*` names still work as fallbacks; when both are set, the
 `AIRESERVE_*` names win.
 
+## GPU availability
+
+`Gpu.Offers.List` is the single-instance catalog. To check an exact deployment
+and purchase model, use `Gpu.Offers.Search` with a Compute-enabled API key:
+
+```go
+client := aireserveruntime.New(aireserveruntime.Options{})
+result, err := client.Gpu.Offers.Search(ctx, &aireserveruntime.GpuSelection{
+    Environment: "bare_metal", Deployment: "cluster", PurchasingModel: "on_demand",
+    Nodes: 8, GpusPerNode: 8, AcceleratorFamily: "B300", Interconnect: "infiniband",
+})
+if err != nil { return err }
+for _, match := range result.Matches {
+    fmt.Println(result.Coverage, match.Status, match.Reason, match.Next)
+}
+```
+
+The search is read-only. A `nil` price or node count is unknown. In particular,
+`track_availability` is an option to set up a separate watch, not a reservation.
+
 ---
 
 ## Quickstart — Converse (non-streaming)
