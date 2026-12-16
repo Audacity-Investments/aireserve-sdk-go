@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strings"
 
 	"github.com/Audacity-Investments/aireserve-sdk-go/aireserveruntime/types"
 )
@@ -165,16 +167,61 @@ func (s *GpuOffersService) Search(ctx context.Context, input *GpuSelection) (*Gp
 	return &out, nil
 }
 
+// The gateway accepts case-insensitive prefixes of families, IDs and public
+// labels. The two SXM labels aren't prefixes of their normalized IDs.
+func (m *GpuSearchMatch) matchesFamily(requested string) bool {
+	normalize := func(s string) string {
+		return strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(s)), "_", " ")
+	}
+	family, prefix := normalize(m.Hardware.Family), normalize(requested)
+	if family == "" {
+		return false
+	}
+	if m.Accelerator == nil {
+		return strings.HasPrefix(family, prefix)
+	}
+	matches := func(s string) bool {
+		return strings.HasPrefix(s, family) && strings.HasPrefix(s, prefix)
+	}
+	return matches(normalize(*m.Accelerator)) ||
+		(*m.Accelerator == "H100_80GB" && matches("H100 SXM")) ||
+		(*m.Accelerator == "H200_141GB" && matches("H200 SXM"))
+}
+
+var gpuSearchUSD = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{6}$`)
+
+func (m *GpuSearchMatch) validPrice() bool {
+	p := m.Price
+	if p == nil {
+		return m.Status != "available"
+	}
+	for _, rate := range []string{p.ComputeUsdPerHour, p.BootAndNetworkUsdPerHour, p.StorageUsdPerHour,
+		p.TotalRunningUsdPerHour, p.AfterTerminateUsdPerHour, p.PerGpuUsdPerHour} {
+		if !gpuSearchUSD.MatchString(rate) {
+			return false
+		}
+	}
+	return p.MinimumBillingSeconds >= 0 && (p.PoweredOffUsdPerHour == nil || gpuSearchUSD.MatchString(*p.PoweredOffUsdPerHour)) &&
+		(m.Status != "available" || strings.Trim(p.TotalRunningUsdPerHour, "0.") != "")
+}
+
 // Only alternatives may change the requested shape. RDMA is a family of
 // fabrics, so a specific InfiniBand or RoCE match can satisfy that request.
 func (m *GpuSearchMatch) validFor(s *GpuSelection) bool {
 	if m.Status == "" || m.Environment == "" || m.Deployment == "" || m.PurchasingModel == "" ||
+		m.Reason == "" || m.Next == "" || m.CapacityBasis == "" || m.Capabilities.Actions == nil ||
 		m.Environment != s.Environment || m.Deployment != s.Deployment || m.PurchasingModel != s.PurchasingModel ||
-		(s.Accelerator != "" && deref(m.Accelerator) != s.Accelerator) {
+		(s.Accelerator != "" && deref(m.Accelerator) != s.Accelerator) || !m.matchesFamily(s.AcceleratorFamily) {
 		return false
 	}
 	network := deref(m.Network.Interconnect)
-	if network != s.Interconnect && !(s.Interconnect == "rdma" && (network == "infiniband" || network == "roce")) {
+	scope := "single_fabric"
+	if s.Interconnect == "" {
+		scope = "independent"
+	} else if s.Interconnect == "private_network" {
+		scope = "private"
+	}
+	if m.Network.Scope != scope || (network != s.Interconnect && !(s.Interconnect == "rdma" && (network == "infiniband" || network == "roce"))) {
 		return false
 	}
 	// Division avoids accepting a product that wrapped to a positive integer.
@@ -183,7 +230,5 @@ func (m *GpuSearchMatch) validFor(s *GpuSelection) bool {
 		h.TotalGpus <= 0 || h.TotalGpus%h.Nodes != 0 || h.TotalGpus/h.Nodes != h.GpusPerNode {
 		return false
 	}
-	return (m.AvailableNodes == nil || *m.AvailableNodes >= 0) &&
-		(m.Status != "available" || m.Price != nil) &&
-		(m.Price == nil || m.Price.TotalRunningUsdPerHour != "")
+	return (m.AvailableNodes == nil || *m.AvailableNodes >= 0) && m.validPrice()
 }
