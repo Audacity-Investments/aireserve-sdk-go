@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -112,6 +113,9 @@ func TestGpuSearchRefusesIncompleteResult(t *testing.T) {
 }
 
 func TestGpuSearchValidatesEachMatch(t *testing.T) {
+	input := &aireserveruntime.GpuSelection{
+		Environment: "container", Deployment: "single", PurchasingModel: "on_demand", Nodes: 1, GpusPerNode: 1,
+	}
 	match := func(nodes, available int, price any) map[string]any {
 		return map[string]any{
 			"environment": "container", "deployment": "single", "purchasingModel": "on_demand",
@@ -120,6 +124,8 @@ func TestGpuSearchValidatesEachMatch(t *testing.T) {
 		}
 	}
 	soldOut := match(1, 0, nil)
+	unpriced := match(1, 1, nil)
+	unpriced["status"] = "available"
 	for _, tc := range []struct {
 		name    string
 		matches []any
@@ -132,15 +138,16 @@ func TestGpuSearchValidatesEachMatch(t *testing.T) {
 		{"zero requested nodes", []any{match(0, 0, nil)}, true},
 		{"negative stock", []any{match(1, -1, nil)}, true},
 		{"empty price", []any{match(1, 0, map[string]any{})}, true},
+		{"available without a price", []any{unpriced}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
 				"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{
 					"coverage": "partial", "matches": tc.matches, "excluded": []any{}, "alternatives": []any{},
-					"facets": map[string]any{"environments": []string{"container"}},
+					"facets": searchFacets(),
 				}),
 			})
-			got, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{})
+			got, err := client.Gpu.Offers.Search(context.Background(), input)
 			if tc.invalid {
 				var sdkErr *types.SdkError
 				if got != nil || !errors.As(err, &sdkErr) {
@@ -153,6 +160,68 @@ func TestGpuSearchValidatesEachMatch(t *testing.T) {
 			}
 			if len(got.Matches) > 0 && (got.Matches[0].AvailableNodes == nil || *got.Matches[0].AvailableNodes != 0 || got.Matches[0].Price != nil) {
 				t.Fatal("expected a known zero count and unknown price")
+			}
+		})
+	}
+}
+
+func searchFacets() map[string]any {
+	return map[string]any{
+		"environments": []string{}, "deployments": []string{}, "purchasingModels": []string{}, "interconnects": []string{},
+		"gpusPerNode": []int{}, "nodes": []int{}, "regions": []string{}, "storageClasses": []string{},
+	}
+}
+
+func TestGpuSearchRequiresAllFacets(t *testing.T) {
+	for name := range searchFacets() {
+		t.Run(name, func(t *testing.T) {
+			facets := searchFacets()
+			delete(facets, name)
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{
+					"coverage": "complete", "matches": []any{}, "excluded": []any{}, "alternatives": []any{}, "facets": facets,
+				}),
+			})
+			got, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{})
+			if got != nil || err == nil {
+				t.Fatal("an absent facet must not be reported as an empty list")
+			}
+		})
+	}
+}
+
+func TestGpuSearchChecksTheRequestedShape(t *testing.T) {
+	for _, tc := range []struct {
+		name, environment, deployment, market, network string
+		nodes, perNode, total                          int
+	}{
+		{"other environment", "vm", "cluster", "on_demand", "infiniband", 8, 8, 64},
+		{"other deployment", "bare_metal", "fleet", "on_demand", "infiniband", 8, 8, 64},
+		{"other market", "bare_metal", "cluster", "reserved", "infiniband", 8, 8, 64},
+		{"other network", "bare_metal", "cluster", "on_demand", "private_network", 8, 8, 64},
+		{"other nodes", "bare_metal", "cluster", "on_demand", "infiniband", 4, 8, 32},
+		{"other per node", "bare_metal", "cluster", "on_demand", "infiniband", 8, 4, 32},
+		{"invalid total", "bare_metal", "cluster", "on_demand", "infiniband", 8, 8, 63},
+		{"overflow", "bare_metal", "cluster", "on_demand", "infiniband", math.MaxInt, 3, math.MaxInt - 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := &aireserveruntime.GpuSelection{Environment: "bare_metal", Deployment: "cluster", PurchasingModel: "on_demand",
+				Nodes: 8, GpusPerNode: 8, Interconnect: "infiniband", AcceleratorFamily: "B300"}
+			if tc.nodes == math.MaxInt {
+				in.Nodes, in.GpusPerNode = tc.nodes, tc.perNode
+			}
+			match := map[string]any{
+				"environment": tc.environment, "deployment": tc.deployment, "purchasingModel": tc.market,
+				"network": map[string]string{"interconnect": tc.network}, "status": "unknown",
+				"hardware": map[string]int{"nodes": tc.nodes, "gpusPerNode": tc.perNode, "totalGpus": tc.total},
+			}
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{
+					"coverage": "complete", "matches": []any{match}, "excluded": []any{}, "alternatives": []any{}, "facets": searchFacets(),
+				}),
+			})
+			if got, err := client.Gpu.Offers.Search(context.Background(), in); got != nil || err == nil {
+				t.Fatalf("inconsistent GPU offer returned: %+v, %v", got, err)
 			}
 		})
 	}
