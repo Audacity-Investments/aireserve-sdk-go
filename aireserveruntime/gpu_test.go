@@ -228,6 +228,37 @@ func TestGpuSearchDistinguishesMissingPriceFieldsFromZeroAndNull(t *testing.T) {
 	}
 }
 
+func TestGpuSearchRejectsANullOverwritingAPrice(t *testing.T) {
+	for _, field := range []string{"egressUsdPerGb", "maxHourlyPrice", "totalRunningUsdPerHour", "minimumBillingSeconds"} {
+		t.Run(field, func(t *testing.T) {
+			row := recordedMatch(t, "structured-container-offers")
+			price := row["price"].(map[string]any)
+			price["egressUsdPerGb"] = "0.010000"
+			price["maxHourlyPrice"] = "3.25"
+			raw, err := json.Marshal(price)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A map alone can't represent a repeated JSON key.
+			row["price"] = json.RawMessage(string(raw[:len(raw)-1]) + `,"` + field + `":null}`)
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{
+					"coverage": "complete", "facets": searchFacets(), "excluded": []any{}, "alternatives": []any{},
+					"matches": []any{row},
+				}),
+			})
+			got, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{
+				Environment: "container", Deployment: "single", PurchasingModel: "on_demand",
+				Nodes: 1, GpusPerNode: 1, Accelerator: "H100_80GB",
+			})
+			var sdk *types.SdkError
+			if got != nil || !errors.As(err, &sdk) || sdk.Retryable {
+				t.Fatalf("expected a nonretryable price error, got %v", err)
+			}
+		})
+	}
+}
+
 func TestGpuSearchValidatesEachMatch(t *testing.T) {
 	input := &aireserveruntime.GpuSelection{
 		Environment: "container", Deployment: "single", PurchasingModel: "on_demand", Nodes: 1, GpusPerNode: 1,
