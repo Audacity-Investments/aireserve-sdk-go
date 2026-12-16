@@ -180,23 +180,39 @@ func TestGpuLaunchIsProviderHiddenAndIdempotent(t *testing.T) {
 	}
 }
 
-func TestGpuQuotedLaunchSendsWorkloadFieldsOnly(t *testing.T) {
+func TestGpuQuotedLaunchPreservesWorkloadAndCeiling(t *testing.T) {
 	client, rs := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
 		"POST /v1/gpu/instances": gpuJSON(202, map[string]string{"operationId": "op-1", "resourceId": "i-1"}),
+		"POST /v1/gpu/clusters":  gpuJSON(202, map[string]string{"operationId": "op-2", "resourceId": "c-1"}),
 	})
-	_, err := client.Gpu.Instances.Launch(context.Background(), &aireserveruntime.InstanceRequest{QuoteID: "q", Accelerator: "H100_80GB", DiskGb: 50, SSHPublicKey: "ssh-ed25519 AAAA", Env: map[string]string{"A": "1"}, IdempotencyKey: "mine"})
+	ctx := context.Background()
+	for _, key := range []string{"mine", "not-valid here", strings.Repeat("x", 181)} {
+		if _, err := client.Gpu.Instances.Launch(ctx, &aireserveruntime.InstanceRequest{QuoteID: "q", IdempotencyKey: key}); err == nil {
+			t.Fatal("accepted invalid GPU idempotency key")
+		}
+	}
+	if len(rs.requests) != 0 {
+		t.Fatal("invalid intent reached the gateway")
+	}
+	_, err := client.Gpu.Instances.Launch(ctx, &aireserveruntime.InstanceRequest{QuoteID: "q", MaxHourlyPrice: "0.000001", Accelerator: "H100_80GB", DiskGb: 50, SSHPublicKey: "ssh-ed25519 AAAA", Env: map[string]string{"A": "1"}, IdempotencyKey: "mine:001"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	req := rs.last()
-	if req.Headers.Get("Idempotency-Key") != "mine" {
+	if req.Headers.Get("Idempotency-Key") != "mine:001" {
 		t.Fatalf("caller key not honoured")
 	}
 	if _, ok := req.Body["accelerator"]; ok {
 		t.Fatal("priced fields must not accompany a quoteId")
 	}
-	if req.Body["quoteId"] != "q" || req.Body["sshPublicKey"] != "ssh-ed25519 AAAA" {
+	if req.Body["quoteId"] != "q" || req.Body["sshPublicKey"] != "ssh-ed25519 AAAA" || req.Body["maxHourlyPrice"] != "0.000001" {
 		t.Fatalf("body %v", req.Body)
+	}
+	if _, err := client.Gpu.Clusters.Launch(ctx, &aireserveruntime.ClusterRequest{QuoteID: "qc", Nodes: 8, MaxHourlyPrice: "2.750001"}); err != nil {
+		t.Fatal(err)
+	}
+	if req := rs.last(); req.Body["nodes"] != nil || req.Body["maxHourlyPrice"] != "2.750001" || req.Body["quoteId"] != "qc" {
+		t.Fatalf("cluster quote lost its ceiling: %v", req.Body)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -130,9 +131,13 @@ func (t *gpuTransport) get(ctx context.Context, path string, out interface{}) er
 	return t.do(ctx, http.MethodGet, path, nil, "", out)
 }
 
+var gpuIntentKey = regexp.MustCompile(`^[A-Za-z0-9:_-]{8,180}$`)
+
 func (t *gpuTransport) mutate(ctx context.Context, method, path string, body interface{}, key, prefix string) (*acceptedOperation, error) {
 	if key == "" {
 		key = newIdempotencyKey(prefix)
+	} else if !gpuIntentKey.MatchString(key) {
+		return nil, &types.SdkError{Message: "GPU idempotency key must contain 8–180 letters, digits, colons, underscores or hyphens"}
 	}
 	var out acceptedOperation
 	if err := t.do(ctx, method, path, body, key, &out); err != nil {
@@ -571,8 +576,8 @@ func (s *GpuInstancesService) Launch(ctx context.Context, input *InstanceRequest
 	}
 	body := *input
 	if body.QuoteID != "" {
-		// Priced fields travel inside the quote token; repeating them would have to match exactly.
-		body.Accelerator, body.MaxHourlyPrice, body.Count, body.Region, body.Image, body.DiskGb = "", "", 0, "", "", 0
+		// The quote fixes the shape. An additional ceiling may only tighten it.
+		body.Accelerator, body.Count, body.Region, body.Image, body.DiskGb = "", 0, "", "", 0
 		body.VolumeID, body.VolumeMountPath, body.Storage = "", "", nil
 	}
 	accepted, err := s.t.mutate(ctx, http.MethodPost, "/v1/gpu/instances", &body, input.IdempotencyKey, "sdk-instance-launch")
@@ -696,7 +701,8 @@ func (s *GpuClustersService) Launch(ctx context.Context, input *ClusterRequest) 
 	}
 	body := *input
 	if body.QuoteID != "" {
-		body.Accelerator, body.Nodes, body.GpusPerNode, body.MaxHourlyPrice, body.Region, body.Orchestrator, body.Image, body.DiskGbPerNode = "", 0, 0, "", "", "", "", 0
+		// Keep a caller's lower ceiling for the whole cluster, even on replay.
+		body.Accelerator, body.Nodes, body.GpusPerNode, body.Region, body.Orchestrator, body.Image, body.DiskGbPerNode = "", 0, 0, "", "", "", 0
 		body.VolumeID, body.VolumeMountPath, body.Storage = "", "", nil
 	}
 	accepted, err := s.t.mutate(ctx, http.MethodPost, "/v1/gpu/clusters", &body, input.IdempotencyKey, "sdk-cluster-launch")
