@@ -1,0 +1,169 @@
+package aireserveruntime
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+
+	"github.com/Audacity-Investments/aireserve-sdk-go/aireserveruntime/types"
+)
+
+// GpuSelection specifies a complete machine, fleet or cluster. MaxHourlyPrice
+// is the USD ceiling for the entire selection, not for a single card.
+type GpuSelection struct {
+	Environment       string               `json:"environment"`
+	Deployment        string               `json:"deployment"`
+	PurchasingModel   string               `json:"purchasingModel"`
+	Nodes             int                  `json:"nodes"`
+	GpusPerNode       int                  `json:"gpusPerNode"`
+	Accelerator       string               `json:"accelerator,omitempty"`
+	AcceleratorFamily string               `json:"acceleratorFamily,omitempty"`
+	MinMemoryGb       int                  `json:"minMemoryGb,omitempty"`
+	Region            string               `json:"region,omitempty"`
+	Interconnect      string               `json:"interconnect,omitempty"`
+	OSProfile         string               `json:"osProfile,omitempty"`
+	Image             string               `json:"image,omitempty"`
+	DiskGb            int                  `json:"diskGb,omitempty"`
+	Storage           *GpuSelectionStorage `json:"storage,omitempty"`
+	MaxHourlyPrice    string               `json:"maxHourlyPrice,omitempty"`
+	MinReadyNodes     int                  `json:"minReadyNodes,omitempty"`
+	MaintainTarget    *bool                `json:"maintainTarget,omitempty"`
+	ReservationID     string               `json:"reservationId,omitempty"`
+}
+
+// GpuSelectionStorage uses exactly one of SizeGiB, MinGiB and VolumeID.
+type GpuSelectionStorage struct {
+	Class    string `json:"class"`
+	SizeGiB  int    `json:"sizeGiB,omitempty"`
+	MinGiB   int    `json:"minGiB,omitempty"`
+	VolumeID string `json:"volumeId,omitempty"`
+	Growable *bool  `json:"growable,omitempty"`
+}
+
+// GpuSearchMatch describes the requested topology. A nil price or node count
+// means unknown, not free or sold out. Search does not reserve stock.
+type GpuSearchMatch struct {
+	Environment      string   `json:"environment"`
+	Deployment       string   `json:"deployment"`
+	PurchasingModel  string   `json:"purchasingModel"`
+	Accelerator      *string  `json:"accelerator"`
+	Region           *string  `json:"region"`
+	Status           string   `json:"status"`
+	Reason           string   `json:"reason"`
+	Next             string   `json:"next"`
+	CapacityBasis    string   `json:"capacityBasis"`
+	AvailableNodes   *int     `json:"availableNodes"`
+	ObservedAt       *string  `json:"observedAt"`
+	ExpiresAt        *string  `json:"expiresAt"`
+	EstimatedMinutes *float64 `json:"estimatedMinutes,omitempty"`
+	Hardware         struct {
+		Family                 string   `json:"family"`
+		Nodes                  int      `json:"nodes"`
+		GpusPerNode            int      `json:"gpusPerNode"`
+		TotalGpus              int      `json:"totalGpus"`
+		ReportedMemoryGbPerGpu *float64 `json:"reportedMemoryGbPerGpu"`
+		CPUCores               *float64 `json:"cpuCores,omitempty"`
+		RAMGb                  *float64 `json:"ramGb,omitempty"`
+		LocalNVMeGiB           *int     `json:"localNvmeGiB,omitempty"`
+	} `json:"hardware"`
+	Network struct {
+		Interconnect *string  `json:"interconnect"`
+		Scope        string   `json:"scope"`
+		RailsPerNode *int     `json:"railsPerNode,omitempty"`
+		GbpsPerRail  *float64 `json:"gbpsPerRail,omitempty"`
+	} `json:"network"`
+	Storage *struct {
+		Class             string `json:"class"`
+		RequestedGiB      int    `json:"requestedGiB"`
+		AllocatedGiB      int    `json:"allocatedGiB"`
+		BillableGiB       int    `json:"billableGiB"`
+		StepGiB           int    `json:"stepGiB"`
+		MountPath         string `json:"mountPath"`
+		Growable          bool   `json:"growable"`
+		SurvivesTerminate bool   `json:"survivesTerminate"`
+		Scope             string `json:"scope"`
+		VolumeID          string `json:"volumeId,omitempty"`
+	} `json:"storage"`
+	ImageProfile *struct {
+		ID       string `json:"id"`
+		Version  string `json:"version"`
+		OS       string `json:"os"`
+		Kernel   string `json:"kernel"`
+		Driver   string `json:"driver"`
+		CUDA     string `json:"cuda"`
+		NCCL     string `json:"nccl"`
+		Toolkit  string `json:"toolkit"`
+		Compiler string `json:"compiler"`
+	} `json:"imageProfile,omitempty"`
+	Capabilities struct {
+		SSH     bool     `json:"ssh"`
+		Events  bool     `json:"events"`
+		Logs    bool     `json:"logs"`
+		Exec    bool     `json:"exec"`
+		Console bool     `json:"console"`
+		Metrics bool     `json:"metrics"`
+		Actions []string `json:"actions"`
+	} `json:"capabilities"`
+	Price *struct {
+		ComputeUsdPerHour        string  `json:"computeUsdPerHour"`
+		BootAndNetworkUsdPerHour string  `json:"bootAndNetworkUsdPerHour"`
+		StorageUsdPerHour        string  `json:"storageUsdPerHour"`
+		TotalRunningUsdPerHour   string  `json:"totalRunningUsdPerHour"`
+		AfterTerminateUsdPerHour string  `json:"afterTerminateUsdPerHour"`
+		PerGpuUsdPerHour         string  `json:"perGpuUsdPerHour"`
+		MinimumBillingSeconds    int     `json:"minimumBillingSeconds"`
+		PoweredOffUsdPerHour     *string `json:"poweredOffUsdPerHour"`
+		MaxHourlyPrice           string  `json:"maxHourlyPrice,omitempty"`
+		EgressUsdPerGb           string  `json:"egressUsdPerGb,omitempty"`
+	} `json:"price"`
+}
+
+// GpuSearchResult keeps unavailable, partial and unverified results distinct.
+type GpuSearchResult struct {
+	Coverage     string           `json:"coverage"`
+	Matches      []GpuSearchMatch `json:"matches"`
+	Alternatives []GpuSelection   `json:"alternatives"`
+	Excluded     []struct {
+		Reason  string `json:"reason"`
+		Message string `json:"message"`
+	} `json:"excluded"`
+	Facets struct {
+		Environments     []string `json:"environments"`
+		Deployments      []string `json:"deployments"`
+		PurchasingModels []string `json:"purchasingModels"`
+		Interconnects    []string `json:"interconnects"`
+		GpusPerNode      []int    `json:"gpusPerNode"`
+		Nodes            []int    `json:"nodes"`
+		Regions          []string `json:"regions"`
+		StorageClasses   []string `json:"storageClasses"`
+	} `json:"facets"`
+}
+
+// Search checks the specified environment, topology and market. This read-only
+// POST creates neither a watch nor a commitment, even if a price is returned.
+func (s *GpuOffersService) Search(ctx context.Context, input *GpuSelection) (*GpuSearchResult, error) {
+	if input == nil {
+		return nil, &types.SdkError{Message: "GPU search needs a selection"}
+	}
+	var out GpuSearchResult
+	if err := s.t.do(ctx, http.MethodPost, "/v1/gpu/offers/search", input, "", &out); err != nil {
+		return nil, err
+	}
+	if (out.Coverage != "complete" && out.Coverage != "partial") || out.Matches == nil ||
+		out.Alternatives == nil || out.Excluded == nil || out.Facets.Environments == nil {
+		return nil, &types.SdkError{Message: "incomplete GPU offer search response"}
+	}
+	// JSON null decodes into a zero-valued match. The requested shape is
+	// required even when the available stock and price are both unknown.
+	for i := range out.Matches {
+		m := &out.Matches[i]
+		h := &m.Hardware
+		if m.Status == "" || m.Environment == "" || m.Deployment == "" || m.PurchasingModel == "" ||
+			h.Nodes <= 0 || h.GpusPerNode <= 0 || h.TotalGpus <= 0 || h.TotalGpus != h.Nodes*h.GpusPerNode ||
+			(m.AvailableNodes != nil && *m.AvailableNodes < 0) ||
+			(m.Price != nil && m.Price.TotalRunningUsdPerHour == "") {
+			return nil, &types.SdkError{Message: fmt.Sprintf("invalid GPU offer search match at index %d", i)}
+		}
+	}
+	return &out, nil
+}

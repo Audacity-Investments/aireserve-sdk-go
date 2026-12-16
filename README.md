@@ -38,6 +38,32 @@ immediately, before any network call.
 The legacy `AUDACITY_*` names still work as fallbacks; when both are set, the
 `AIRESERVE_*` names win.
 
+## GPU availability
+
+`Gpu.Offers.List` is the single-instance catalog. To check an exact deployment
+and purchase model, use `Gpu.Offers.Search` with a Compute-enabled API key:
+
+```go
+client := aireserveruntime.New(aireserveruntime.Options{})
+result, err := client.Gpu.Offers.Search(ctx, &aireserveruntime.GpuSelection{
+    Environment: "bare_metal", Deployment: "cluster", PurchasingModel: "on_demand",
+    Nodes: 8, GpusPerNode: 8, AcceleratorFamily: "B300", Interconnect: "infiniband",
+})
+if err != nil { return err }
+for _, match := range result.Matches {
+    fmt.Println(result.Coverage, match.Status, match.Reason, match.Next)
+}
+```
+
+`Search` is read-only. A `nil` `match.Price` or `match.AvailableNodes` means
+the value is unknown. When `match.Reason` is `track_availability`, the service
+recommends setting up a separate watch. Search creates no watch or reservation.
+
+For GPU writes, keep the `IdempotencyKey` on the operation handle. If the
+response is lost or the receipt is incomplete, use `errors.As` to get the sent
+key from `*aireserveruntime.GpuMutationError`. Retry only the identical request
+with that key, even when the SDK generated it.
+
 ---
 
 ## Quickstart — Converse (non-streaming)
