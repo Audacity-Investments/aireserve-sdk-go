@@ -2,6 +2,7 @@ package aireserveruntime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -188,7 +189,52 @@ func (m *GpuSearchMatch) matchesFamily(requested string) bool {
 		(*m.Accelerator == "H200_141GB" && matches("H200 SXM"))
 }
 
-var gpuSearchUSD = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{6}$`)
+var (
+	gpuSearchUSD    = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{6}$`)
+	gpuSearchBudget = regexp.MustCompile(`^[0-9]{1,7}(\.[0-9]{1,6})?$`)
+)
+
+// UnmarshalJSON checks price field presence before Go's zero values can
+// turn a missing minimum into zero or a missing powered-off rate into null.
+// Keep the public field types and preserve an explicitly unpriced watch.
+func (m *GpuSearchMatch) UnmarshalJSON(data []byte) error {
+	type match GpuSearchMatch
+	var wire struct {
+		match
+		Price json.RawMessage `json:"price"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if len(wire.Price) == 0 {
+		return fmt.Errorf("missing GPU search price")
+	}
+	if err := json.Unmarshal(wire.Price, &wire.match.Price); err != nil {
+		return err
+	}
+	if p := wire.match.Price; p != nil {
+		var fields struct {
+			Minimum    *int            `json:"minimumBillingSeconds"`
+			PoweredOff json.RawMessage `json:"poweredOffUsdPerHour"`
+			Egress     json.RawMessage `json:"egressUsdPerGb"`
+			Ceiling    json.RawMessage `json:"maxHourlyPrice"`
+		}
+		if err := json.Unmarshal(wire.Price, &fields); err != nil {
+			return err
+		}
+		if fields.Minimum == nil || fields.PoweredOff == nil {
+			return fmt.Errorf("incomplete GPU search billing terms")
+		}
+		if fields.Egress != nil && !gpuSearchUSD.MatchString(p.EgressUsdPerGb) {
+			return fmt.Errorf("invalid GPU search egress rate")
+		}
+		if fields.Ceiling != nil && (!gpuSearchBudget.MatchString(p.MaxHourlyPrice) || strings.Trim(p.MaxHourlyPrice, "0.") == "") {
+			return fmt.Errorf("invalid GPU search price ceiling")
+		}
+	}
+	*m = GpuSearchMatch(wire.match)
+	return nil
+}
 
 func (m *GpuSearchMatch) validPrice() bool {
 	p := m.Price

@@ -158,6 +158,76 @@ func recordedMatch(t *testing.T, scenario string) map[string]any {
 	return nil
 }
 
+func TestGpuSearchDistinguishesMissingPriceFieldsFromZeroAndNull(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		value       any
+		omit, valid bool
+	}{
+		{"zero minimum", "minimumBillingSeconds", 0, false, true},
+		{"absent minimum", "minimumBillingSeconds", nil, true, false},
+		{"null minimum", "minimumBillingSeconds", nil, false, false},
+		{"negative minimum", "minimumBillingSeconds", -1, false, false},
+		{"unknown powered off", "poweredOffUsdPerHour", nil, false, true},
+		{"absent powered off", "poweredOffUsdPerHour", nil, true, false},
+		{"invalid powered off", "poweredOffUsdPerHour", "", false, false},
+		{"priced powered off", "poweredOffUsdPerHour", "0.010000", false, true},
+		{"absent egress", "egressUsdPerGb", nil, true, true},
+		{"valid egress", "egressUsdPerGb", "0.000000", false, true},
+		{"null egress", "egressUsdPerGb", nil, false, false},
+		{"empty egress", "egressUsdPerGb", "", false, false},
+		{"malformed egress", "egressUsdPerGb", "garbage", false, false},
+		{"short egress", "egressUsdPerGb", "0.15", false, false},
+		{"valid ceiling", "maxHourlyPrice", "3.25", false, true},
+		{"null ceiling", "maxHourlyPrice", nil, false, false},
+		{"zero ceiling", "maxHourlyPrice", "0.000000", false, false},
+		{"invalid ceiling", "maxHourlyPrice", "free", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := recordedMatch(t, "structured-container-offers")
+			price := row["price"].(map[string]any)
+			if tc.omit {
+				delete(price, tc.field)
+			} else {
+				price[tc.field] = tc.value
+			}
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{
+					"coverage": "complete", "facets": searchFacets(), "excluded": []any{}, "alternatives": []any{},
+					"matches": []any{row},
+				}),
+			})
+			result, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{
+				Environment: "container", Deployment: "single", PurchasingModel: "on_demand",
+				Nodes: 1, GpusPerNode: 1, Accelerator: "H100_80GB",
+			})
+			if !tc.valid {
+				var sdk *types.SdkError
+				if result != nil || !errors.As(err, &sdk) || sdk.Retryable {
+					t.Fatalf("expected a nonretryable price error, got %v", err)
+				}
+				return
+			}
+			if err != nil || result == nil || len(result.Matches) != 1 || result.Matches[0].Price == nil {
+				t.Fatalf("expected a priced match, got %v", err)
+			}
+			got := result.Matches[0].Price
+			if got.MinimumBillingSeconds != 0 || (got.PoweredOffUsdPerHour == nil) != (price["poweredOffUsdPerHour"] == nil) {
+				t.Fatal("minimum billing or powered-off price changed during decoding")
+			}
+			if got.PoweredOffUsdPerHour != nil && *got.PoweredOffUsdPerHour != price["poweredOffUsdPerHour"] {
+				t.Fatal("explicit powered-off price was lost")
+			}
+			if tc.field == "maxHourlyPrice" && got.MaxHourlyPrice != tc.value {
+				t.Fatal("explicit ceiling was lost")
+			}
+			if tc.field == "egressUsdPerGb" && !tc.omit && got.EgressUsdPerGb != tc.value {
+				t.Fatal("explicit egress price was lost")
+			}
+		})
+	}
+}
+
 func TestGpuSearchValidatesEachMatch(t *testing.T) {
 	input := &aireserveruntime.GpuSelection{
 		Environment: "container", Deployment: "single", PurchasingModel: "on_demand", Nodes: 1, GpusPerNode: 1,
@@ -173,6 +243,8 @@ func TestGpuSearchValidatesEachMatch(t *testing.T) {
 	unpriced["status"] = "available"
 	missingCaps := match(1, 0, nil)
 	delete(missingCaps, "capabilities")
+	missingPrice := match(1, 0, nil)
+	delete(missingPrice, "price")
 	free := recordedMatch(t, "structured-container-offers")
 	free["price"].(map[string]any)["totalRunningUsdPerHour"] = "0.000000"
 	for _, tc := range []struct {
@@ -189,6 +261,7 @@ func TestGpuSearchValidatesEachMatch(t *testing.T) {
 		{"empty price", []any{match(1, 0, map[string]any{})}, true},
 		{"incomplete price", []any{match(1, 0, map[string]any{"totalRunningUsdPerHour": "1.000000"})}, true},
 		{"missing capabilities", []any{missingCaps}, true},
+		{"missing nullable price", []any{missingPrice}, true},
 		{"available without a price", []any{unpriced}, true},
 		{"available with zero total", []any{free}, true},
 	} {
