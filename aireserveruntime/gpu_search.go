@@ -145,25 +145,45 @@ func (s *GpuOffersService) Search(ctx context.Context, input *GpuSelection) (*Gp
 	if input == nil {
 		return nil, &types.SdkError{Message: "GPU search needs a selection"}
 	}
+	selection := *input
 	var out GpuSearchResult
-	if err := s.t.do(ctx, http.MethodPost, "/v1/gpu/offers/search", input, "", &out); err != nil {
+	if err := s.t.do(ctx, http.MethodPost, "/v1/gpu/offers/search", &selection, "", &out); err != nil {
 		return nil, err
 	}
+	f := &out.Facets
 	if (out.Coverage != "complete" && out.Coverage != "partial") || out.Matches == nil ||
-		out.Alternatives == nil || out.Excluded == nil || out.Facets.Environments == nil {
+		out.Alternatives == nil || out.Excluded == nil || f.Environments == nil || f.Deployments == nil ||
+		f.PurchasingModels == nil || f.Interconnects == nil || f.GpusPerNode == nil || f.Nodes == nil ||
+		f.Regions == nil || f.StorageClasses == nil {
 		return nil, &types.SdkError{Message: "incomplete GPU offer search response"}
 	}
-	// JSON null decodes into a zero-valued match. The requested shape is
-	// required even when the available stock and price are both unknown.
 	for i := range out.Matches {
-		m := &out.Matches[i]
-		h := &m.Hardware
-		if m.Status == "" || m.Environment == "" || m.Deployment == "" || m.PurchasingModel == "" ||
-			h.Nodes <= 0 || h.GpusPerNode <= 0 || h.TotalGpus <= 0 || h.TotalGpus != h.Nodes*h.GpusPerNode ||
-			(m.AvailableNodes != nil && *m.AvailableNodes < 0) ||
-			(m.Price != nil && m.Price.TotalRunningUsdPerHour == "") {
+		if !out.Matches[i].validFor(&selection) {
 			return nil, &types.SdkError{Message: fmt.Sprintf("invalid GPU offer search match at index %d", i)}
 		}
 	}
 	return &out, nil
+}
+
+// Only alternatives may change the requested shape. RDMA is a family of
+// fabrics, so a specific InfiniBand or RoCE match can satisfy that request.
+func (m *GpuSearchMatch) validFor(s *GpuSelection) bool {
+	if m.Status == "" || m.Environment == "" || m.Deployment == "" || m.PurchasingModel == "" ||
+		m.Environment != s.Environment || m.Deployment != s.Deployment || m.PurchasingModel != s.PurchasingModel ||
+		(s.Accelerator != "" && deref(m.Accelerator) != s.Accelerator) {
+		return false
+	}
+	network := deref(m.Network.Interconnect)
+	if network != s.Interconnect && !(s.Interconnect == "rdma" && (network == "infiniband" || network == "roce")) {
+		return false
+	}
+	// Division avoids accepting a product that wrapped to a positive integer.
+	h := &m.Hardware
+	if h.Nodes != s.Nodes || h.GpusPerNode != s.GpusPerNode || h.Nodes <= 0 || h.GpusPerNode <= 0 ||
+		h.TotalGpus <= 0 || h.TotalGpus%h.Nodes != 0 || h.TotalGpus/h.Nodes != h.GpusPerNode {
+		return false
+	}
+	return (m.AvailableNodes == nil || *m.AvailableNodes >= 0) &&
+		(m.Status != "available" || m.Price != nil) &&
+		(m.Price == nil || m.Price.TotalRunningUsdPerHour != "")
 }
