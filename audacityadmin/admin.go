@@ -864,7 +864,7 @@ func (a *ComputeAdmin) ListGpuVolumes(ctx context.Context, input map[string]any)
 //   - minReadyNodes
 //   - maintainTarget
 //   - reservationId
-//   - resizeFleetId: Quote a replacement target for this fleet only. Cannot launch a new fleet.
+//   - resizeFleetId: Resize an existing fleet only. Omit storage and do not use the reserved purchasing model. This quote cannot launch a new fleet.
 //   - collection (required): machines for a VM or physical server, fleets for independent workers, machine-clusters for connected machines.
 func (a *ComputeAdmin) QuoteGpuAllocation(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "quote_gpu_allocation", input)
