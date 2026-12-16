@@ -12,7 +12,10 @@ type GpuCapabilities struct {
 	Restart               bool `json:"restart"`
 	SSH                   bool `json:"ssh"`
 	Logs                  bool `json:"logs"`
+	Metrics               bool `json:"metrics"`
+	Exec                  bool `json:"exec"`
 	PersistentVolumes     bool `json:"persistentVolumes"`
+	Growable              bool `json:"growable"`
 	StopPreservesRootDisk bool `json:"stopPreservesRootDisk"`
 }
 
@@ -28,6 +31,38 @@ type GpuPersistentStorage struct {
 	SurvivesStop      bool    `json:"survivesStop"`
 	SurvivesTerminate bool    `json:"survivesTerminate"`
 	MultiAttach       bool    `json:"multiAttach"`
+	Growable          bool    `json:"growable"`
+}
+
+// GpuHostFacts describes the actual host selected at quote or placement time.
+// Unknown facts are absent; a CPU quota may include a fraction of a core.
+type GpuHostFacts struct {
+	CPUCores        *float64 `json:"cpuCores,omitempty"`
+	RAMGb           *float64 `json:"ramGb,omitempty"`
+	CUDAVersion     *string  `json:"cudaVersion,omitempty"`
+	NetworkDownMbps *float64 `json:"networkDownMbps,omitempty"`
+	NetworkUpMbps   *float64 `json:"networkUpMbps,omitempty"`
+}
+
+// GpuRange covers the in-stock hosts which reported one fact.
+type GpuRange[T float64 | string] struct {
+	Min T `json:"min"`
+	Max T `json:"max"`
+}
+
+type GpuHostRange struct {
+	CPUCores        *GpuRange[float64] `json:"cpuCores,omitempty"`
+	RAMGb           *GpuRange[float64] `json:"ramGb,omitempty"`
+	CUDAVersion     *GpuRange[string]  `json:"cudaVersion,omitempty"`
+	NetworkDownMbps *GpuRange[float64] `json:"networkDownMbps,omitempty"`
+	NetworkUpMbps   *GpuRange[float64] `json:"networkUpMbps,omitempty"`
+}
+
+// GpuPriceRung counts machines available at one price; nil means unquantified stock.
+type GpuPriceRung struct {
+	UsdPerHour string   `json:"usdPerHour"`
+	Units      *int     `json:"units"`
+	Regions    []string `json:"regions"`
 }
 
 // GpuOffer is what AI Reserve can provide for one accelerator at one count,
@@ -43,6 +78,8 @@ type GpuOffer struct {
 	FromUsdPerHour *string         `json:"fromUsdPerHour"`
 	Regions        []string        `json:"regions"`
 	Capabilities   GpuCapabilities `json:"capabilities"`
+	Host           *GpuHostRange   `json:"host,omitempty"`
+	PriceLadder    []GpuPriceRung  `json:"priceLadder,omitempty"`
 }
 
 // ListGpuOffersInput filters GET /v1/gpu/offers. Zero values are omitted.
@@ -64,6 +101,7 @@ type GpuPort struct {
 type GpuStorageRequest struct {
 	PersistentGb int    `json:"persistentGb"`
 	MountPath    string `json:"mountPath,omitempty"`
+	Growable     bool   `json:"growable,omitempty"`
 }
 
 // InstanceRequest prices or launches one instance. Accelerator is a public id
@@ -145,12 +183,14 @@ type GpuInstanceQuote struct {
 	} `json:"storage"`
 	Runtime      GpuRuntime      `json:"runtime"`
 	Capabilities GpuCapabilities `json:"capabilities"`
+	Host         *GpuHostFacts   `json:"host,omitempty"`
 }
 
 // GpuRuntime is the provider-neutral runtime profile.
 type GpuRuntime struct {
 	Type    string  `json:"type"`
 	Profile *string `json:"profile"`
+	Image   string  `json:"image,omitempty"`
 }
 
 // RecoveryPolicy chooses what happens when a resource stops on its own.
@@ -167,6 +207,16 @@ type RecoveryState struct {
 	MaxAttempts   *int           `json:"maxAttempts"`
 	LastAttemptAt *string        `json:"lastAttemptAt"`
 	LastOutcome   *string        `json:"lastOutcome"`
+}
+
+// GpuBilling is usage from the charge journal, never an estimate from a quote.
+type GpuBilling struct {
+	MeteredUsd     string  `json:"meteredUsd"`
+	BilledSeconds  int64   `json:"billedSeconds"`
+	BilledFrom     *string `json:"billedFrom"`
+	BilledThrough  *string `json:"billedThrough"`
+	MeteredThrough *string `json:"meteredThrough"`
+	Charges        int     `json:"charges"`
 }
 
 // GpuInstance is a provider-hidden GPU instance.
@@ -193,10 +243,15 @@ type GpuInstance struct {
 		UsdPerHour            string `json:"usdPerHour"`
 		StorageOnlyUsdPerHour string `json:"storageOnlyUsdPerHour"`
 	} `json:"price"`
-	Capabilities GpuCapabilities `json:"capabilities"`
-	Recovery     RecoveryState   `json:"recovery"`
-	CreatedAt    string          `json:"createdAt"`
-	LastError    *string         `json:"lastError"`
+	Capabilities GpuCapabilities      `json:"capabilities"`
+	Host         *GpuHostFacts        `json:"host,omitempty"`
+	Billing      *GpuBilling          `json:"billing,omitempty"`
+	Recovery     RecoveryState        `json:"recovery"`
+	CreatedAt    string               `json:"createdAt"`
+	ReadyAt      *string              `json:"readyAt"`
+	TerminatedAt *string              `json:"terminatedAt"`
+	LastError    *string              `json:"lastError"`
+	Failure      *GpuOperationFailure `json:"failure"`
 }
 
 // GpuSSH is a structured SSH endpoint.
@@ -257,12 +312,13 @@ type GpuCluster struct {
 		UsdPerHour            string `json:"usdPerHour"`
 		StorageOnlyUsdPerHour string `json:"storageOnlyUsdPerHour"`
 	} `json:"price"`
-	Capabilities GpuCapabilities  `json:"capabilities"`
-	Recovery     RecoveryState    `json:"recovery"`
-	Nodes        []GpuClusterNode `json:"nodes"`
-	CreatedAt    string           `json:"createdAt"`
-	ReadyAt      *string          `json:"readyAt"`
-	LastError    *string          `json:"lastError"`
+	Capabilities GpuCapabilities      `json:"capabilities"`
+	Recovery     RecoveryState        `json:"recovery"`
+	Nodes        []GpuClusterNode     `json:"nodes"`
+	CreatedAt    string               `json:"createdAt"`
+	ReadyAt      *string              `json:"readyAt"`
+	LastError    *string              `json:"lastError"`
+	Failure      *GpuOperationFailure `json:"failure"`
 }
 
 // GpuClusterQuote is a priced, placeable cluster request.
@@ -328,6 +384,9 @@ type GpuVolume struct {
 	HourlyRateUsd      string  `json:"hourlyRateUsd"`
 	PaidThroughAt      *string `json:"paidThroughAt"`
 	CreatedAt          string  `json:"createdAt"`
+	Capabilities       struct {
+		Growable bool `json:"growable"`
+	} `json:"capabilities"`
 }
 
 // CreateVolumeInput creates a standalone volume in a region.
@@ -336,6 +395,7 @@ type CreateVolumeInput struct {
 	Region          string `json:"region"`
 	SizeGb          int    `json:"sizeGb"`
 	AcceleratorHint string `json:"acceleratorHint,omitempty"`
+	Growable        bool   `json:"growable,omitempty"`
 	// AcknowledgeHourlyBilling must be true: the volume bills from creation until deleted.
 	AcknowledgeHourlyBilling bool   `json:"-"`
 	IdempotencyKey           string `json:"-"`
