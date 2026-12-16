@@ -923,7 +923,7 @@ func (a *ComputeAdmin) RecoverGpuCluster(ctx context.Context, input map[string]a
 	return a.c.call(ctx, "recover_gpu_cluster", input)
 }
 
-// RequestGpuReservation — Submit a nonbinding capacity request for human review. Specify the selection, absolute start time, hours, total USD budget and optional flexibility. Does not buy or guarantee capacity (write).
+// RequestGpuReservation — Watch on-demand GPU availability until a requested start or request reserved terms. Specify the selection, absolute start time, hours, total USD budget and optional flexibility. Does not buy or guarantee capacity (write).
 // Input fields:
 //   - selection (required)
 //   - startAt (required)
