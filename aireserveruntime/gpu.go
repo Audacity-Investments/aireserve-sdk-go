@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -154,8 +156,18 @@ func (t *gpuTransport) get(ctx context.Context, path string, out interface{}) er
 // server cycles, keeps issuing new cursors indefinitely, or loses a page.
 const gpuListPageLimit = 1000
 
-func listGpuResources[T any](ctx context.Context, t *gpuTransport, path string) ([]T, error) {
-	rows := make([]T, 0)
+type gpuRow interface{ gpuID() string }
+
+func (r GpuInstance) gpuID() string           { return r.ID }
+func (r GpuCluster) gpuID() string            { return r.ID }
+func (r GpuVolume) gpuID() string             { return r.ID }
+func (r GpuTemplate) gpuID() string           { return r.ID }
+func (r GpuSSHKey) gpuID() string             { return r.ID }
+func (r GpuRegistryCredential) gpuID() string { return r.ID }
+
+// A public List must finish every page. The readback of a specific accepted
+// resource can stop as soon as it finds that ID, without risking a later 503.
+func walkGpuResources[T gpuRow](ctx context.Context, t *gpuTransport, path string, visit func(T) bool) error {
 	seen := make(map[string]bool)
 	next := path
 	for range gpuListPageLimit {
@@ -164,23 +176,54 @@ func listGpuResources[T any](ctx context.Context, t *gpuTransport, path string) 
 			NextCursor string `json:"nextCursor"`
 		}
 		if err := t.get(ctx, next, &page); err != nil {
-			return nil, err
+			return err
 		}
 		if page.Data == nil {
-			return nil, &types.SdkError{Message: "incomplete GPU list page: missing data array"}
+			return &types.SdkError{Message: "incomplete GPU list page: missing data array"}
 		}
-		rows = append(rows, page.Data...)
+		for _, row := range page.Data {
+			if strings.TrimSpace(row.gpuID()) == "" {
+				return &types.SdkError{Message: "invalid GPU list row: missing resource ID"}
+			}
+			if !visit(row) {
+				return nil
+			}
+		}
 		cursor := page.NextCursor
 		if cursor == "" {
-			return rows, nil
+			return nil
 		}
 		if seen[cursor] || strings.TrimSpace(cursor) == "" {
-			return nil, &types.SdkError{Message: "invalid or repeated GPU list cursor"}
+			return &types.SdkError{Message: "invalid or repeated GPU list cursor"}
 		}
 		seen[cursor] = true
 		next = path + "?cursor=" + url.QueryEscape(cursor)
 	}
-	return nil, &types.SdkError{Message: "GPU list exceeded page limit"}
+	return &types.SdkError{Message: "GPU list exceeded page limit"}
+}
+
+func listGpuResources[T gpuRow](ctx context.Context, t *gpuTransport, path string) ([]T, error) {
+	rows := make([]T, 0)
+	err := walkGpuResources(ctx, t, path, func(row T) bool {
+		rows = append(rows, row)
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func findGpuResource[T gpuRow](ctx context.Context, t *gpuTransport, path, id string) (*T, error) {
+	var found *T
+	err := walkGpuResources(ctx, t, path, func(row T) bool {
+		if row.gpuID() != id {
+			return true
+		}
+		found = &row
+		return false
+	})
+	return found, err
 }
 
 var gpuIntentKey = regexp.MustCompile(`^[A-Za-z0-9:_-]{8,180}$`)
@@ -203,7 +246,10 @@ func (t *gpuTransport) submit(ctx context.Context, method, path string, body int
 		(receipt.Accepted != nil && !*receipt.Accepted) || (receipt.Status != nil && *receipt.Status != "accepted")) {
 		err = &types.SdkError{Message: "invalid GPU mutation receipt: expected an accepted resourceId"}
 	}
-	if _, ok := err.(*types.SdkError); ok {
+	// A gateway timeout or 5xx can occur after the upstream accepted the
+	// mutation. Return the sent key while keeping the typed API error usable.
+	var api *types.APIError
+	if _, ok := err.(*types.SdkError); ok || (errors.As(err, &api) && (api.StatusCode >= 500 || api.StatusCode == http.StatusRequestTimeout)) {
 		return &GpuMutationError{IdempotencyKey: key, Err: err}
 	}
 	return err
@@ -256,6 +302,10 @@ func (t *gpuTransport) operation(a *acceptedOperation, resource gpuResource, del
 func (t *gpuTransport) wait(ctx context.Context, operationID string, resource gpuResource, opts *WaitOptions, read func(context.Context) error) (*GpuOperationRecord, error) {
 	timeoutMs, pollMs := defaultWaitMs[resource], defaultPollMs[resource]
 	if opts != nil {
+		const maxMillis = math.MaxInt64 / int64(time.Millisecond)
+		if opts.Timeout < 0 || opts.Timeout > maxMillis || opts.PollInterval < 0 || opts.PollInterval > maxMillis {
+			return nil, &types.SdkError{Message: "GPU wait durations must be nonnegative and fit in a time.Duration"}
+		}
 		if opts.Timeout > 0 {
 			timeoutMs = opts.Timeout
 		}
@@ -283,10 +333,7 @@ func (t *gpuTransport) wait(ctx context.Context, operationID string, resource gp
 
 // poll polls GET /v1/gpu/operations/{id} until terminal (backoff ×1.5 capped at 5 s).
 func (t *gpuTransport) poll(ctx context.Context, operationID string, pollMs int64) (*GpuOperationRecord, error) {
-	delay := time.Duration(pollMs) * time.Millisecond
-	if delay < 10*time.Millisecond {
-		delay = 10 * time.Millisecond
-	}
+	delay := min(5*time.Second, max(10*time.Millisecond, time.Duration(pollMs)*time.Millisecond))
 	for ctx.Err() == nil {
 		var record GpuOperationRecord
 		if err := t.get(ctx, "/v1/gpu/operations/"+operationID, &record); err != nil {
@@ -330,10 +377,16 @@ func (op *GpuOperation) waitFor(ctx context.Context, opts *WaitOptions, want gpu
 	return err
 }
 
-func waitGpuResource[T any](ctx context.Context, op *GpuOperation, opts *WaitOptions, kind gpuResource) (*T, error) {
+func waitGpuResource[T gpuRow](ctx context.Context, op *GpuOperation, opts *WaitOptions, kind gpuResource) (*T, error) {
 	var out T
 	err := op.waitFor(ctx, opts, kind, func(ctx context.Context) error {
-		return op.t.get(ctx, fmt.Sprintf("/v1/gpu/%s/%s", kind, op.ResourceID), &out)
+		if err := op.t.get(ctx, fmt.Sprintf("/v1/gpu/%s/%s", kind, op.ResourceID), &out); err != nil {
+			return err
+		}
+		if out.gpuID() != op.ResourceID {
+			return &types.SdkError{Message: "GPU resource does not match the accepted operation"}
+		}
+		return nil
 	})
 	if err != nil || op.deleted {
 		return nil, err
@@ -366,15 +419,10 @@ func (op *GpuOperation) WaitTemplate(ctx context.Context, opts *WaitOptions) (*G
 func (op *GpuOperation) WaitRegistry(ctx context.Context, opts *WaitOptions) (*GpuRegistryCredential, error) {
 	var out *GpuRegistryCredential
 	err := op.waitFor(ctx, opts, resourceRegistries, func(ctx context.Context) error {
-		rows, err := listGpuResources[GpuRegistryCredential](ctx, op.t, "/v1/gpu/registries")
-		if err != nil {
+		var err error
+		out, err = findGpuResource[GpuRegistryCredential](ctx, op.t, "/v1/gpu/registries", op.ResourceID)
+		if err != nil || out != nil {
 			return err
-		}
-		for _, row := range rows {
-			if row.ID == op.ResourceID {
-				out = &row
-				return nil
-			}
 		}
 		return &types.ResourceNotFoundException{APIError: types.APIError{
 			Message: "registry credential not found after GPU operation succeeded", ErrorCode: "not_found", StatusCode: http.StatusNotFound,
@@ -938,14 +986,12 @@ func (s *GpuSshKeysService) Add(ctx context.Context, name, publicKey string, ide
 	if err := s.t.submit(ctx, http.MethodPost, "/v1/gpu/ssh-keys", body, deref(idempotencyKey), "sdk-ssh-key-add", &accepted); err != nil {
 		return nil, err
 	}
-	keys, err := s.List(ctx)
+	key, err := findGpuResource[GpuSSHKey](ctx, s.t, "/v1/gpu/ssh-keys", accepted.ResourceID)
 	if err != nil {
 		return nil, &GpuMutationError{IdempotencyKey: accepted.IdempotencyKey, Err: err}
 	}
-	for i := range keys {
-		if keys[i].ID == accepted.ResourceID {
-			return &keys[i], nil
-		}
+	if key != nil {
+		return key, nil
 	}
 	return nil, &GpuMutationError{
 		IdempotencyKey: accepted.IdempotencyKey,

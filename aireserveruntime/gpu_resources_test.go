@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/Audacity-Investments/aireserve-sdk-go/aireserveruntime"
 	"github.com/Audacity-Investments/aireserve-sdk-go/aireserveruntime/types"
@@ -74,6 +76,48 @@ func TestGpuInvalidReceiptsKeepTheSentKey(t *testing.T) {
 			sent := rs.last().Headers.Get("Idempotency-Key")
 			if rs.count() != 1 || sent == "" || mutation.IdempotencyKey != sent || (tc.key != "" && sent != tc.key) {
 				t.Fatalf("expected one recoverable write, got %d, key %q, error key %q", rs.count(), sent, mutation.IdempotencyKey)
+			}
+		})
+	}
+}
+
+func TestGpuGatewayFailuresKeepTheSentKeyAndCause(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		key    string
+		body   string
+	}{
+		{502, "", ""},
+		{504, "my-intent", `{"error":{"code":"upstream_error"}}`},
+		{500, "", "not JSON"},
+		{408, "", ""},
+		{409, "my-intent", `{"error":{"code":"no_capacity"}}`},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			client, rs := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"POST /v1/gpu/instances": func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				},
+			})
+			op, err := client.Gpu.Instances.Launch(context.Background(), &aireserveruntime.InstanceRequest{
+				QuoteID: "q", IdempotencyKey: tc.key,
+			})
+			var mutation *aireserveruntime.GpuMutationError
+			var api *types.APIError
+			if op != nil || rs.count() != 1 || !errors.As(err, &api) || api.StatusCode != tc.status {
+				t.Fatalf("expected one failed write, got %+v, %v after %d requests", op, err, rs.count())
+			}
+			if tc.status == 409 {
+				var refusal *types.NoCapacityError
+				if errors.As(err, &mutation) || !errors.As(err, &refusal) {
+					t.Fatalf("a definitive refusal is not ambiguous: %v", err)
+				}
+				return
+			}
+			sent := rs.last().Headers.Get("Idempotency-Key")
+			if !errors.As(err, &mutation) || sent == "" || mutation.IdempotencyKey != sent || (tc.key != "" && sent != tc.key) {
+				t.Fatalf("unrecoverable write after HTTP %d: %v", tc.status, err)
 			}
 		})
 	}
@@ -159,6 +203,9 @@ func TestGpuListsNeverReturnPartialResults(t *testing.T) {
 		{"cycle", map[string]any{"data": []any{}, "nextCursor": "b"}, 3},
 		{"missing data", map[string]any{"nextCursor": "b"}, 2},
 		{"null data", map[string]any{"data": nil}, 2},
+		{"null row", map[string]any{"data": []any{nil}}, 2},
+		{"missing id", map[string]any{"data": []any{map[string]string{}}}, 2},
+		{"blank id", map[string]any{"data": []any{map[string]string{"id": " "}}}, 2},
 		{"non-string cursor", map[string]any{"data": []any{}, "nextCursor": 3}, 2},
 		{"blank cursor", map[string]any{"data": []any{}, "nextCursor": " "}, 2},
 	} {
@@ -177,6 +224,73 @@ func TestGpuListsNeverReturnPartialResults(t *testing.T) {
 				t.Fatalf("expected a pagination error, got %+v, %v after %d requests", rows, err, rs.count())
 			}
 		})
+	}
+}
+
+func TestGpuReadbacksStopAtTheMatchingID(t *testing.T) {
+	page := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		gpuJSON(200, map[string]any{"data": []map[string]string{{"id": "other"}, {"id": "target"}}, "nextCursor": "b"})(w, r)
+	}
+	client, rs := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /v1/gpu/ssh-keys":     gpuJSON(202, map[string]string{"resourceId": "target"}),
+		"POST /v1/gpu/registries":   gpuJSON(202, map[string]string{"operationId": "op", "resourceId": "target"}),
+		"GET /v1/gpu/operations/op": gpuJSON(200, map[string]string{"status": "succeeded"}),
+		"GET /v1/gpu/ssh-keys":      page,
+		"GET /v1/gpu/registries":    page,
+	})
+	ctx := context.Background()
+	if key, err := client.Gpu.SshKeys.Add(ctx, "example", "public", nil); err != nil || key == nil || key.ID != "target" || rs.count() != 2 {
+		t.Fatalf("SSH readback: %+v, %v", key, err)
+	}
+	op, err := client.Gpu.Registries.Add(ctx, &aireserveruntime.AddRegistryInput{Name: "example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, err := op.WaitRegistry(ctx, nil); err != nil || row == nil || row.ID != "target" || rs.count() != 5 {
+		t.Fatalf("registry readback: %+v, %v", row, err)
+	}
+	if rows, err := client.Gpu.Registries.List(ctx); err == nil || rows != nil || rs.count() != 7 {
+		t.Fatalf("public list must fail on the next page: %+v, %v", rows, err)
+	}
+}
+
+func TestGpuWaitRejectsOutOfRangeDurationsBeforePolling(t *testing.T) {
+	const maxMillis = math.MaxInt64 / int64(time.Millisecond)
+	client, rs := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"GET /v1/gpu/operations/op": gpuJSON(200, map[string]string{"status": "succeeded"}),
+	})
+	for _, opts := range []aireserveruntime.WaitOptions{
+		{Timeout: -1}, {PollInterval: -1}, {Timeout: maxMillis + 1}, {PollInterval: maxMillis + 1},
+	} {
+		var sdk *types.SdkError
+		if _, err := client.Gpu.Operations.Wait(context.Background(), "op", &opts); !errors.As(err, &sdk) || rs.count() != 0 {
+			t.Fatalf("invalid wait options %+v: %v after %d requests", opts, err, rs.count())
+		}
+	}
+	if _, err := client.Gpu.Operations.Wait(context.Background(), "op", &aireserveruntime.WaitOptions{Timeout: maxMillis}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGpuWaitRejectsMissingOrMismatchedReadback(t *testing.T) {
+	for _, body := range []any{nil, map[string]string{}, map[string]string{"id": "other"}} {
+		client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+			"POST /v1/gpu/instances":    gpuJSON(202, map[string]string{"operationId": "op", "resourceId": "i"}),
+			"GET /v1/gpu/operations/op": gpuJSON(200, map[string]string{"status": "succeeded"}),
+			"GET /v1/gpu/instances/i":   gpuJSON(200, body),
+		})
+		op, err := client.Gpu.Instances.Launch(context.Background(), &aireserveruntime.InstanceRequest{QuoteID: "quote"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sdk *types.SdkError
+		if row, err := op.Wait(context.Background(), nil); row != nil || !errors.As(err, &sdk) {
+			t.Fatalf("accepted incorrect readback: %+v, %v", row, err)
+		}
 	}
 }
 
