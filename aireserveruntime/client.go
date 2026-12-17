@@ -78,10 +78,9 @@ type Client struct {
 	// POST /v1/messages/count_tokens.
 	Messages *MessagesService
 
-	// Gpu is the provider-hidden GPU infrastructure surface (spec §10):
-	// Gpu.Offers, Gpu.Instances, Gpu.Clusters, Gpu.Volumes, Gpu.SshKeys,
-	// Gpu.Registries, Gpu.Templates, Gpu.Operations and Gpu.Usage over
-	// /v1/gpu. Nothing here accepts or returns a provider identity.
+	// Gpu provides discovery, container instances and clusters, machine
+	// images, machines, fleets, machine clusters and their supporting
+	// resources over /v1/gpu without exposing a provider identity.
 	Gpu *GpuService
 }
 

@@ -42,6 +42,94 @@ func TestGpuLostResponsePreservesTheGeneratedKey(t *testing.T) {
 	}
 }
 
+func TestGpuAllocationWriteOnlyReplaysByCallerIntent(t *testing.T) {
+	var keys, bodies []string
+	client := gpuTransportClient(NoTimeout, func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		bodies = append(bodies, string(body))
+		if len(keys) == 1 {
+			resp := gpuResponse(`{"error":{"code":"provider_unavailable","message":"Busy."}}`)
+			resp.StatusCode = 503
+			return resp, nil
+		}
+		resp := gpuResponse(`{"accepted":true,"status":"accepted","resourceType":"fleet","resourceId":"f","operationId":"op"}`)
+		resp.StatusCode = 202
+		return resp, nil
+	})
+	ctx := context.Background()
+	input := &LaunchAllocationInput{QuoteID: "q", InterruptionAcknowledged: true, Labels: map[string]string{"team": "dev"}}
+	_, err := client.Gpu.Fleets.Launch(ctx, input)
+	var mutation *GpuMutationError
+	var cause *types.ServiceUnavailableException
+	if !errors.As(err, &mutation) || !errors.As(err, &cause) || len(keys) != 1 ||
+		!strings.HasPrefix(keys[0], "sdk-fleet-launch-") || mutation.IdempotencyKey != keys[0] {
+		t.Fatalf("expected one recoverable 503: %v, %v", keys, err)
+	}
+	input.IdempotencyKey = mutation.IdempotencyKey
+	op, err := client.Gpu.Fleets.Launch(ctx, input)
+	if err != nil || len(keys) != 2 || keys[0] != keys[1] || bodies[0] != bodies[1] || op.IdempotencyKey != keys[0] {
+		t.Fatalf("unexpected replay: %v, %v, %v", keys, bodies, err)
+	}
+}
+
+func TestGpuMalformedAllocationReceiptPreservesIntent(t *testing.T) {
+	for _, body := range []string{
+		`{"operationId":"op","resourceId":"m","resourceType":"machine","status":"accepted"}`,
+		`{"operationId":"op","resourceId":"m","resourceType":"machine","accepted":true}`,
+		`{"operationId":"op","resourceId":"m","resourceType":"fleet","accepted":true,"status":"accepted"}`,
+		`{"operationId":"op","resourceId":"other","resourceType":"machine","accepted":true,"status":"accepted"}`,
+		`{"operationId":"op","resourceId":"m","resourceType":"machine","accepted":true,"status":"accepted","price":{}}`,
+	} {
+		calls := 0
+		client := gpuTransportClient(NoTimeout, func(r *http.Request) (*http.Response, error) {
+			calls++
+			resp := gpuResponse(body)
+			resp.StatusCode = 202
+			return resp, nil
+		})
+		key := "endmachine:1"
+		op, err := client.Gpu.Machines.Terminate(context.Background(), "m", &key)
+		var mutation *GpuMutationError
+		var sdk *types.SdkError
+		if op != nil || calls != 1 || !errors.As(err, &mutation) || mutation.IdempotencyKey != key ||
+			!errors.As(err, &sdk) || sdk.Retryable {
+			t.Fatalf("invalid receipt %s: %+v, %v after %d calls", body, op, err, calls)
+		}
+	}
+}
+
+func TestGpuAllocationWaitBudgetIncludesReadRetries(t *testing.T) {
+	var paths []string
+	client := gpuTransportClient(NoTimeout, func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		switch len(paths) {
+		case 1:
+			resp := gpuResponse(`{"operationId":"op","resourceId":"m","resourceType":"machine","accepted":true,"status":"accepted"}`)
+			resp.StatusCode = 202
+			return resp, nil
+		case 2:
+			return gpuResponse(`{"status":"succeeded"}`), nil
+		default:
+			resp := gpuResponse(`{"error":{"code":"provider_unavailable"}}`)
+			resp.StatusCode = 503
+			resp.Header = http.Header{"Retry-After": []string{"90"}}
+			return resp, nil
+		}
+	})
+	ctx := context.Background()
+	op, err := client.Gpu.Machines.Launch(ctx, &LaunchAllocationInput{QuoteID: "q"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var timeout *types.OperationTimeoutError
+	_, err = op.WaitAllocation(ctx, &WaitOptions{Timeout: 80})
+	if !errors.As(err, &timeout) || timeout.OperationID != "op" || timeout.ResourceID != "m" || timeout.ResourceType != "machine" ||
+		strings.Join(paths, ",") != "POST /v1/gpu/machines,GET /v1/gpu/operations/op,GET /v1/gpu/machines/m" {
+		t.Fatalf("expected resumable timeout on readback, got %v after %v", err, paths)
+	}
+}
+
 func TestGpuListStopsAtPageLimit(t *testing.T) {
 	pages := 0
 	client := gpuTransportClient(NoTimeout, func(r *http.Request) (*http.Response, error) {

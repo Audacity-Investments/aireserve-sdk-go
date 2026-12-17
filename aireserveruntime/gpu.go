@@ -27,29 +27,37 @@ import (
 // ceiling; AI Reserve places it on whichever backing provider has stock and
 // nothing here accepts or returns a provider identity.
 type GpuService struct {
-	Offers     *GpuOffersService
-	Instances  *GpuInstancesService
-	Clusters   *GpuClustersService
-	Volumes    *GpuVolumesService
-	SshKeys    *GpuSshKeysService
-	Registries *GpuRegistriesService
-	Templates  *GpuTemplatesService
-	Operations *GpuOperationsService
-	Usage      *GpuUsageService
+	Offers          *GpuOffersService
+	MachineImages   *GpuMachineImagesService
+	Machines        *GpuMachinesService
+	Fleets          *GpuFleetsService
+	MachineClusters *GpuMachineClustersService
+	Instances       *GpuInstancesService
+	Clusters        *GpuClustersService
+	Volumes         *GpuVolumesService
+	SshKeys         *GpuSshKeysService
+	Registries      *GpuRegistriesService
+	Templates       *GpuTemplatesService
+	Operations      *GpuOperationsService
+	Usage           *GpuUsageService
 }
 
 func newGpuService(c *Client) *GpuService {
 	t := &gpuTransport{client: c}
 	return &GpuService{
-		Offers:     &GpuOffersService{t},
-		Instances:  &GpuInstancesService{t},
-		Clusters:   &GpuClustersService{t},
-		Volumes:    &GpuVolumesService{t},
-		SshKeys:    &GpuSshKeysService{t},
-		Registries: &GpuRegistriesService{t},
-		Templates:  &GpuTemplatesService{t},
-		Operations: &GpuOperationsService{t},
-		Usage:      &GpuUsageService{t},
+		Offers:          &GpuOffersService{t},
+		MachineImages:   &GpuMachineImagesService{t},
+		Machines:        &GpuMachinesService{gpuAllocations{t, resourceMachines}},
+		Fleets:          &GpuFleetsService{gpuAllocations{t, resourceFleets}},
+		MachineClusters: &GpuMachineClustersService{gpuAllocations{t, resourceMachineClusters}},
+		Instances:       &GpuInstancesService{t},
+		Clusters:        &GpuClustersService{t},
+		Volumes:         &GpuVolumesService{t},
+		SshKeys:         &GpuSshKeysService{t},
+		Registries:      &GpuRegistriesService{t},
+		Templates:       &GpuTemplatesService{t},
+		Operations:      &GpuOperationsService{t},
+		Usage:           &GpuUsageService{t},
 	}
 }
 
@@ -62,12 +70,13 @@ func newGpuService(c *Client) *GpuService {
 type gpuTransport struct{ client *Client }
 
 type acceptedOperation struct {
-	OperationID    string  `json:"operationId"`
-	ResourceID     string  `json:"resourceId"`
-	ResourceType   string  `json:"resourceType"`
-	Accepted       *bool   `json:"accepted"`
-	Status         *string `json:"status"`
-	IdempotencyKey string  `json:"-"`
+	OperationID    string          `json:"operationId"`
+	ResourceID     string          `json:"resourceId"`
+	ResourceType   string          `json:"resourceType"`
+	Accepted       *bool           `json:"accepted"`
+	Status         *string         `json:"status"`
+	Price          *GpuLaunchPrice `json:"price"`
+	IdempotencyKey string          `json:"-"`
 }
 
 // GpuMutationError preserves the sent key when the outcome of a write is
@@ -287,21 +296,33 @@ func (t *gpuTransport) mutate(ctx context.Context, method, path string, body int
 type gpuResource string
 
 const (
-	resourceInstances  gpuResource = "instances"
-	resourceClusters   gpuResource = "clusters"
-	resourceVolumes    gpuResource = "volumes"
-	resourceTemplates  gpuResource = "templates"
-	resourceRegistries gpuResource = "registries"
+	resourceMachines        gpuResource = "machines"
+	resourceFleets          gpuResource = "fleets"
+	resourceMachineClusters gpuResource = "machine-clusters"
+	resourceInstances       gpuResource = "instances"
+	resourceClusters        gpuResource = "clusters"
+	resourceVolumes         gpuResource = "volumes"
+	resourceTemplates       gpuResource = "templates"
+	resourceRegistries      gpuResource = "registries"
 )
 
-var defaultWaitMs = map[gpuResource]int64{resourceInstances: 600_000, resourceClusters: 1_200_000, resourceVolumes: 300_000, resourceTemplates: 120_000, resourceRegistries: 120_000}
-var defaultPollMs = map[gpuResource]int64{resourceInstances: 1_000, resourceClusters: 2_000, resourceVolumes: 1_000, resourceTemplates: 1_000, resourceRegistries: 1_000}
+var gpuWaitDefaults = map[gpuResource]WaitOptions{
+	resourceMachines:        {Timeout: 3_600_000, PollInterval: 2_000},
+	resourceFleets:          {Timeout: 3_600_000, PollInterval: 2_000},
+	resourceMachineClusters: {Timeout: 3_600_000, PollInterval: 2_000},
+	resourceInstances:       {Timeout: 600_000, PollInterval: 1_000},
+	resourceClusters:        {Timeout: 1_200_000, PollInterval: 2_000},
+	resourceVolumes:         {Timeout: 300_000, PollInterval: 1_000},
+	resourceTemplates:       {Timeout: 120_000, PollInterval: 1_000},
+	resourceRegistries:      {Timeout: 120_000, PollInterval: 1_000},
+}
 
 // GpuOperation is the handle for an accepted asynchronous mutation (202).
 type GpuOperation struct {
 	ID             string
 	ResourceID     string
 	ResourceType   string
+	Price          *GpuLaunchPrice
 	IdempotencyKey string `json:"-"`
 	t              *gpuTransport
 	resource       gpuResource
@@ -310,7 +331,7 @@ type GpuOperation struct {
 
 func (t *gpuTransport) operation(a *acceptedOperation, resource gpuResource, deleted bool) *GpuOperation {
 	return &GpuOperation{
-		ID: a.OperationID, ResourceID: a.ResourceID, ResourceType: a.ResourceType,
+		ID: a.OperationID, ResourceID: a.ResourceID, ResourceType: a.ResourceType, Price: a.Price,
 		IdempotencyKey: a.IdempotencyKey, t: t, resource: resource, deleted: deleted,
 	}
 }
@@ -318,7 +339,8 @@ func (t *gpuTransport) operation(a *acceptedOperation, resource gpuResource, del
 // A wait is one budget for all requests (including retries), sleeps and the
 // final resource read. Keep cancellation by the caller distinct from expiry.
 func (op *GpuOperation) wait(ctx context.Context, opts *WaitOptions, read func(context.Context) error) (*GpuOperationRecord, error) {
-	timeoutMs, pollMs := defaultWaitMs[op.resource], defaultPollMs[op.resource]
+	defaults := gpuWaitDefaults[op.resource]
+	timeoutMs, pollMs := defaults.Timeout, defaults.PollInterval
 	if opts != nil {
 		const maxMillis = math.MaxInt64 / int64(time.Millisecond)
 		if opts.Timeout < 0 || opts.Timeout > maxMillis || opts.PollInterval < 0 || opts.PollInterval > maxMillis {

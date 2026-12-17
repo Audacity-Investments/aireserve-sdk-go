@@ -41,6 +41,9 @@ func validateGpuSelection(s *GpuSelection) error {
 		s.MinReadyNodes < 0 || s.MinReadyNodes > s.Nodes {
 		return &types.SdkError{Message: "partial readiness and replenishment require a valid fleet target"}
 	}
+	if s.MaintainTarget != nil && *s.MaintainTarget && s.PurchasingModel != "spot" {
+		return &types.SdkError{Message: "automatic replacement is only available for a spot VM fleet"}
+	}
 	if s.AcceleratorFamily != "" && (s.Accelerator != "" || !gpuFamily.MatchString(strings.TrimSpace(s.AcceleratorFamily))) {
 		return &types.SdkError{Message: "choose one accelerator or accelerator family"}
 	}

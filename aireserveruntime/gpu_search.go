@@ -312,11 +312,16 @@ func (p *GpuAllocationPrice) withinLimit(s *GpuSelection) bool {
 		return false
 	}
 	total := gpuMicros(p.TotalRunningUsdPerHour)
+	compute := gpuMicros(p.ComputeUsdPerHour)
+	storage := gpuMicros(p.StorageUsdPerHour)
+	if compute <= 0 || total != compute+gpuMicros(p.BootAndNetworkUsdPerHour)+storage {
+		return false
+	}
 	if s.MaxHourlyPrice == "" {
-		return total > 0
+		return true
 	}
 	if s.Storage != nil && s.Storage.VolumeID != "" {
-		total -= gpuMicros(p.StorageUsdPerHour) // Existing storage already bills separately.
+		total -= storage // Existing storage already bills separately.
 	}
 	limit := gpuMicros(s.MaxHourlyPrice)
 	return total > 0 && total <= limit && (p.MaxHourlyPrice == "" || gpuMicros(p.MaxHourlyPrice) <= limit)
@@ -326,11 +331,28 @@ func (p *GpuAllocationPrice) withinLimit(s *GpuSelection) bool {
 // fabrics, so a specific InfiniBand or RoCE match can satisfy that request.
 func (m *GpuSearchMatch) validFor(s *GpuSelection) bool {
 	return slices.Contains([]string{"available", "limited", "sold_out", "unknown", "stale", "unavailable", "unsupported"}, m.Status) &&
-		m.Reason != "" && m.Next != "" && m.CapacityBasis != "" && m.Capabilities.Actions != nil &&
+		m.Reason != "" && m.Next != "" && m.CapacityBasis != "" && m.Capabilities.supports(s) &&
 		m.Environment == s.Environment && m.Deployment == s.Deployment && m.PurchasingModel == s.PurchasingModel &&
-		m.Hardware.matches(s, m.Accelerator) && m.Network.matches(s) &&
+		m.Hardware.matches(s, m.Accelerator) && m.Network.matches(s) && m.Storage.matches(s.Storage) &&
+		(s.OSProfile == "" || m.ImageProfile != nil && m.ImageProfile.ID == s.OSProfile) &&
 		(m.AvailableNodes == nil || *m.AvailableNodes >= 0) &&
 		(m.Status != "available" || m.Price.withinLimit(s))
+}
+
+// Only an existing volume identified in both the request and the offer can
+// be excluded from a whole-order ceiling.
+func (a *GpuAllocationStorage) matches(disk *GpuSelectionStorage) bool {
+	if disk == nil {
+		return a == nil
+	}
+	return a != nil && a.Class == disk.Class && sameGpuID(a.VolumeID, disk.VolumeID) &&
+		(disk.SizeGiB == 0 || a.AllocatedGiB == disk.SizeGiB) && a.AllocatedGiB >= disk.MinGiB &&
+		(disk.Growable == nil || !*disk.Growable || a.Growable)
+}
+
+func (c *GpuAllocationCapabilities) supports(s *GpuSelection) bool {
+	return c.Actions != nil && (s.MaintainTarget == nil || !*s.MaintainTarget ||
+		c.MaintainTarget != nil && *c.MaintainTarget)
 }
 
 func (n *GpuNetwork) matches(s *GpuSelection) bool {
