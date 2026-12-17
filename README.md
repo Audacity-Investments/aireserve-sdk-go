@@ -45,10 +45,13 @@ and purchase model, use `Gpu.Offers.Search` with a Compute-enabled API key:
 
 ```go
 client := aireserveruntime.New(aireserveruntime.Options{})
-result, err := client.Gpu.Offers.Search(ctx, &aireserveruntime.GpuSelection{
-    Environment: "bare_metal", Deployment: "cluster", PurchasingModel: "on_demand",
-    Nodes: 8, GpusPerNode: 8, AcceleratorFamily: "B300", Interconnect: "infiniband",
-})
+selection := &aireserveruntime.GpuSelection{
+    Environment: "vm", Deployment: "single", PurchasingModel: "on_demand",
+    Nodes: 1, GpusPerNode: 1, AcceleratorFamily: "H100", MinMemoryGb: 80,
+    MinVCPUs: 8, MinRAMGiB: 64, MinBootDiskGiB: 100, MinLocalNVMeGiB: 256,
+    PublicIP: "static", MaxHourlyPrice: "3.00",
+}
+result, err := client.Gpu.Offers.Search(ctx, selection)
 if err != nil { return err }
 for _, match := range result.Matches {
     fmt.Println(result.Coverage, match.Status, match.Reason, match.Next)
@@ -56,13 +59,23 @@ for _, match := range result.Matches {
 ```
 
 `Search` is read-only. A `nil` `match.Price` or `match.AvailableNodes` means
-the value is unknown. When `match.Reason` is `track_availability`, the service
-recommends setting up a separate watch. Search creates no watch or reservation.
+unknown. Partial coverage does not mean sold out. `Facets.MemoryGb` gives GPU
+memory sizes; `Facets.PublicIPs` and `Facets.MaintainTarget` are optional.
+The CPU, RAM, boot disk, local NVMe and `PublicIP` requirements apply per VM.
+Use positive sizes (zero omits the requirement) and `"static"` or `"dynamic"`.
+Choose the purchase model explicitly. Alternatives are never applied automatically.
 
 For GPU writes, keep the `IdempotencyKey` on the operation handle. If the
 response is lost or the receipt is incomplete, use `errors.As` to get the sent
 key from `*aireserveruntime.GpuMutationError`. Retry only the identical request
 with that key, even when the SDK generated it.
+
+`Gpu.Operations.Get` returns an operation record with `Failure` when available.
+The same details are on `*types.OperationFailedError` from a wait and on
+`*types.APIError` for an immediate GPU refusal. Check `Failure.Phase`, `Reason`,
+`MemberIDs`, `Next`, `BillingImpact`, `Reference`, `Retryable`, `RetryAfterSeconds`
+and `Alternatives`. Older operations can omit retry advice. A timeout ends the
+wait, not the operation. Resume with `client.Gpu.Operations.Wait(ctx, op.ID, opts)`.
 
 ---
 

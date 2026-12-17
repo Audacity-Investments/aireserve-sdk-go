@@ -3,6 +3,7 @@ package aireserveruntime
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -63,6 +64,7 @@ type gpuTransport struct{ client *Client }
 type acceptedOperation struct {
 	OperationID    string  `json:"operationId"`
 	ResourceID     string  `json:"resourceId"`
+	ResourceType   string  `json:"resourceType"`
 	Accepted       *bool   `json:"accepted"`
 	Status         *string `json:"status"`
 	IdempotencyKey string  `json:"-"`
@@ -127,7 +129,7 @@ func (t *gpuTransport) do(ctx context.Context, method, path string, body interfa
 		defer resp.Body.Close()
 		respBody, readErr := io.ReadAll(resp.Body)
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			return parseErrorBody(respBody, resp.StatusCode, resp.Header)
+			return parseGpuError(respBody, resp.StatusCode, resp.Header)
 		}
 		if readErr != nil {
 			return &types.SdkError{Message: "failed to read response body", Err: readErr, Retryable: true}
@@ -226,7 +228,19 @@ func findGpuResource[T gpuRow](ctx context.Context, t *gpuTransport, path, id st
 	return found, err
 }
 
-var gpuIntentKey = regexp.MustCompile(`^[A-Za-z0-9:_-]{8,180}$`)
+var (
+	gpuIntentKey = regexp.MustCompile(`^[A-Za-z0-9:_-]{8,180}$`)
+	gpuUUID      = regexp.MustCompile(`(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+)
+
+func validGpuID(id string) bool {
+	return strings.TrimSpace(id) != "" && id != "." && id != ".."
+}
+
+// UUIDs can be canonicalized on readback. Opaque IDs must match exactly.
+func sameGpuID(a, b string) bool {
+	return a == b || gpuUUID.MatchString(a) && strings.EqualFold(a, b)
+}
 
 // submit sends a mutation once. A nil receipt means the caller needs only
 // the HTTP outcome (SSH key revocation), not a resource or operation ID.
@@ -242,7 +256,7 @@ func (t *gpuTransport) submit(ctx context.Context, method, path string, body int
 		out = receipt
 	}
 	err := t.do(ctx, method, path, body, key, out)
-	if err == nil && receipt != nil && (strings.TrimSpace(receipt.ResourceID) == "" ||
+	if err == nil && receipt != nil && (!validGpuID(receipt.ResourceID) ||
 		(receipt.Accepted != nil && !*receipt.Accepted) || (receipt.Status != nil && *receipt.Status != "accepted")) {
 		err = &types.SdkError{Message: "invalid GPU mutation receipt: expected an accepted resourceId"}
 	}
@@ -260,7 +274,7 @@ func (t *gpuTransport) mutate(ctx context.Context, method, path string, body int
 	if err := t.submit(ctx, method, path, body, key, prefix, &out); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(out.OperationID) == "" {
+	if !validGpuID(out.OperationID) {
 		return nil, &GpuMutationError{IdempotencyKey: out.IdempotencyKey, Err: &types.SdkError{Message: "invalid GPU mutation receipt: missing operationId"}}
 	}
 	return &out, nil
@@ -287,6 +301,7 @@ var defaultPollMs = map[gpuResource]int64{resourceInstances: 1_000, resourceClus
 type GpuOperation struct {
 	ID             string
 	ResourceID     string
+	ResourceType   string
 	IdempotencyKey string `json:"-"`
 	t              *gpuTransport
 	resource       gpuResource
@@ -294,13 +309,16 @@ type GpuOperation struct {
 }
 
 func (t *gpuTransport) operation(a *acceptedOperation, resource gpuResource, deleted bool) *GpuOperation {
-	return &GpuOperation{ID: a.OperationID, ResourceID: a.ResourceID, IdempotencyKey: a.IdempotencyKey, t: t, resource: resource, deleted: deleted}
+	return &GpuOperation{
+		ID: a.OperationID, ResourceID: a.ResourceID, ResourceType: a.ResourceType,
+		IdempotencyKey: a.IdempotencyKey, t: t, resource: resource, deleted: deleted,
+	}
 }
 
 // A wait is one budget for all requests (including retries), sleeps and the
 // final resource read. Keep cancellation by the caller distinct from expiry.
-func (t *gpuTransport) wait(ctx context.Context, operationID string, resource gpuResource, opts *WaitOptions, read func(context.Context) error) (*GpuOperationRecord, error) {
-	timeoutMs, pollMs := defaultWaitMs[resource], defaultPollMs[resource]
+func (op *GpuOperation) wait(ctx context.Context, opts *WaitOptions, read func(context.Context) error) (*GpuOperationRecord, error) {
+	timeoutMs, pollMs := defaultWaitMs[op.resource], defaultPollMs[op.resource]
 	if opts != nil {
 		const maxMillis = math.MaxInt64 / int64(time.Millisecond)
 		if opts.Timeout < 0 || opts.Timeout > maxMillis || opts.PollInterval < 0 || opts.PollInterval > maxMillis {
@@ -314,11 +332,13 @@ func (t *gpuTransport) wait(ctx context.Context, operationID string, resource gp
 		}
 	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
-	expired := &types.OperationTimeoutError{OperationID: operationID, Timeout: timeout.String()}
+	expired := &types.OperationTimeoutError{
+		OperationID: op.ID, ResourceID: op.ResourceID, ResourceType: op.ResourceType, Timeout: timeout.String(),
+	}
 	bounded, cancel := context.WithTimeoutCause(ctx, timeout, expired)
 	defer cancel()
 
-	record, err := t.poll(bounded, operationID, pollMs)
+	record, err := op.poll(bounded, pollMs)
 	if err == nil && read != nil && bounded.Err() == nil {
 		err = read(bounded)
 	}
@@ -332,26 +352,31 @@ func (t *gpuTransport) wait(ctx context.Context, operationID string, resource gp
 }
 
 // poll polls GET /v1/gpu/operations/{id} until terminal (backoff ×1.5 capped at 5 s).
-func (t *gpuTransport) poll(ctx context.Context, operationID string, pollMs int64) (*GpuOperationRecord, error) {
+func (op *GpuOperation) poll(ctx context.Context, pollMs int64) (*GpuOperationRecord, error) {
 	delay := min(5*time.Second, max(10*time.Millisecond, time.Duration(pollMs)*time.Millisecond))
+	operations := GpuOperationsService{op.t}
 	for ctx.Err() == nil {
-		var record GpuOperationRecord
-		if err := t.get(ctx, "/v1/gpu/operations/"+operationID, &record); err != nil {
+		record, err := operations.Get(ctx, op.ID)
+		if err != nil {
 			return nil, err
+		}
+		if (op.ResourceID != "" && record.ResourceID != "" && !sameGpuID(record.ResourceID, op.ResourceID)) ||
+			(op.ResourceType != "" && record.ResourceType != "" && record.ResourceType != op.ResourceType) {
+			return nil, &types.SdkError{Message: "GPU operation does not match the accepted resource"}
 		}
 		switch record.Status {
 		case "succeeded":
-			return &record, nil
+			return record, nil
 		case "failed", "cancelled":
-			msg := "GPU operation " + record.Status
-			var failure *types.OperationFailure
+			msg := cmp.Or(deref(record.ErrorMessage), "GPU operation "+record.Status)
 			if record.Failure != nil {
-				failure = &types.OperationFailure{Code: record.Failure.Code, Actor: record.Failure.Actor, Message: record.Failure.Message, Next: record.Failure.Next}
-				msg = record.Failure.Message
-			} else if record.ErrorMessage != nil {
-				msg = *record.ErrorMessage
+				msg = cmp.Or(record.Failure.Message, msg)
 			}
-			return nil, &types.OperationFailedError{OperationID: operationID, Message: msg, Failure: failure}
+			return nil, &types.OperationFailedError{
+				OperationID: op.ID, ResourceID: cmp.Or(record.ResourceID, op.ResourceID),
+				ResourceType: cmp.Or(record.ResourceType, op.ResourceType),
+				Message:      msg, Failure: (*types.OperationFailure)(record.Failure),
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -373,17 +398,17 @@ func (op *GpuOperation) waitFor(ctx context.Context, opts *WaitOptions, want gpu
 	if op.deleted {
 		read = nil
 	}
-	_, err := op.t.wait(ctx, op.ID, op.resource, opts, read)
+	_, err := op.wait(ctx, opts, read)
 	return err
 }
 
 func waitGpuResource[T gpuRow](ctx context.Context, op *GpuOperation, opts *WaitOptions, kind gpuResource) (*T, error) {
 	var out T
 	err := op.waitFor(ctx, opts, kind, func(ctx context.Context) error {
-		if err := op.t.get(ctx, fmt.Sprintf("/v1/gpu/%s/%s", kind, op.ResourceID), &out); err != nil {
+		if err := op.t.get(ctx, fmt.Sprintf("/v1/gpu/%s/%s", kind, url.PathEscape(op.ResourceID)), &out); err != nil {
 			return err
 		}
-		if out.gpuID() != op.ResourceID {
+		if !sameGpuID(out.gpuID(), op.ResourceID) {
 			return &types.SdkError{Message: "GPU resource does not match the accepted operation"}
 		}
 		return nil
@@ -436,7 +461,7 @@ func (op *GpuOperation) WaitRegistry(ctx context.Context, opts *WaitOptions) (*G
 
 // WaitDone polls any operation until terminal without reading the resource.
 func (op *GpuOperation) WaitDone(ctx context.Context, opts *WaitOptions) error {
-	_, err := op.t.wait(ctx, op.ID, op.resource, opts, nil)
+	_, err := op.wait(ctx, opts, nil)
 	return err
 }
 
@@ -445,16 +470,27 @@ type GpuOperationsService struct{ t *gpuTransport }
 
 // Get reads one operation record.
 func (s *GpuOperationsService) Get(ctx context.Context, operationID string) (*GpuOperationRecord, error) {
+	if !validGpuID(operationID) {
+		return nil, &types.SdkError{Message: "a GPU operation ID is required"}
+	}
 	var out GpuOperationRecord
-	if err := s.t.get(ctx, "/v1/gpu/operations/"+operationID, &out); err != nil {
+	if err := s.t.get(ctx, "/v1/gpu/operations/"+url.PathEscape(operationID), &out); err != nil {
 		return nil, err
+	}
+	if out.Status == "" || (out.ID != "" && !sameGpuID(out.ID, operationID)) ||
+		(out.OperationID != "" && !sameGpuID(out.OperationID, operationID)) {
+		return nil, &types.SdkError{Message: "invalid or mismatched GPU operation"}
+	}
+	if out.Failure != nil && out.Failure.Code == "" {
+		out.Failure = nil
 	}
 	return &out, nil
 }
 
 // Wait polls until terminal and returns the record.
 func (s *GpuOperationsService) Wait(ctx context.Context, operationID string, opts *WaitOptions) (*GpuOperationRecord, error) {
-	return s.t.wait(ctx, operationID, resourceInstances, opts, nil)
+	op := GpuOperation{ID: operationID, resource: resourceInstances, t: s.t}
+	return op.wait(ctx, opts, nil)
 }
 
 // ---------------------------------------------------------------------------

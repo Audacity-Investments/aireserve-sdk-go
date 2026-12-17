@@ -79,8 +79,23 @@ func (rs *routeServer) last() seenRequest {
 	return rs.requests[len(rs.requests)-1]
 }
 
+func unknownClusterMatch() map[string]any {
+	return map[string]any{
+		"environment": "bare_metal", "deployment": "cluster", "purchasingModel": "on_demand",
+		"hardware":     map[string]any{"family": "B300", "nodes": 8, "gpusPerNode": 8, "totalGpus": 64},
+		"network":      map[string]any{"interconnect": "infiniband", "scope": "single_fabric"},
+		"capabilities": map[string]any{"actions": []string{}}, "capacityBasis": "unknown",
+		"availableNodes": nil, "price": nil, "status": "unknown", "reason": "group_unverified", "next": "Check again.",
+	}
+}
+
 func TestGpuOfferSearchUsesTheFullTopology(t *testing.T) {
-	client, rs, _ := replayServer(t, loadScenarios(t, "physical-b300-review"))
+	client, rs := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{
+			"coverage": "complete", "matches": []any{unknownClusterMatch()}, "facets": searchFacets(),
+			"excluded": []any{}, "alternatives": []any{},
+		}),
+	})
 	input := &aireserveruntime.GpuSelection{
 		Environment: "bare_metal", Deployment: "cluster", PurchasingModel: "on_demand",
 		AcceleratorFamily: "B300", Nodes: 8, GpusPerNode: 8, Interconnect: "infiniband",
@@ -91,8 +106,8 @@ func TestGpuOfferSearchUsesTheFullTopology(t *testing.T) {
 	}
 	row := result.Matches[0]
 	if row.Hardware.TotalGpus != 64 || row.Network.Scope != "single_fabric" ||
-		row.Reason != "track_availability" || row.Price != nil || row.AvailableNodes != nil {
-		t.Fatalf("the watch must not claim capacity or a price: %+v", row)
+		row.Reason != "group_unverified" || row.Price != nil || row.AvailableNodes != nil {
+		t.Fatalf("unknown supply must not claim capacity or a price: %+v", row)
 	}
 	req := rs.last()
 	if req.Method != "POST" || req.Path != "/v1/gpu/offers/search" || req.Headers.Get("Idempotency-Key") != "" ||
@@ -107,7 +122,9 @@ func TestGpuSearchRefusesIncompleteResult(t *testing.T) {
 	client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
 		"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{"matches": []any{}}),
 	})
-	if _, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{}); err == nil {
+	if _, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{
+		Environment: "container", Deployment: "single", PurchasingModel: "on_demand", Nodes: 1, GpusPerNode: 1,
+	}); err == nil {
 		t.Fatal("malformed inventory is not an empty market")
 	}
 }
@@ -324,7 +341,7 @@ func TestGpuSearchValidatesEachMatch(t *testing.T) {
 func searchFacets() map[string]any {
 	return map[string]any{
 		"environments": []string{}, "deployments": []string{}, "purchasingModels": []string{}, "interconnects": []string{},
-		"gpusPerNode": []int{}, "nodes": []int{}, "regions": []string{}, "storageClasses": []string{},
+		"gpusPerNode": []int{}, "nodes": []int{}, "regions": []string{}, "memoryGb": []int{}, "storageClasses": []string{},
 	}
 }
 
@@ -338,7 +355,9 @@ func TestGpuSearchRequiresAllFacets(t *testing.T) {
 					"coverage": "complete", "matches": []any{}, "excluded": []any{}, "alternatives": []any{}, "facets": facets,
 				}),
 			})
-			got, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{})
+			got, err := client.Gpu.Offers.Search(context.Background(), &aireserveruntime.GpuSelection{
+				Environment: "vm", Deployment: "single", PurchasingModel: "on_demand", Nodes: 1, GpusPerNode: 1,
+			})
 			if got != nil || err == nil {
 				t.Fatal("an absent facet must not be reported as an empty list")
 			}
@@ -353,7 +372,7 @@ func TestGpuSearchChecksTheRequestedShape(t *testing.T) {
 	}{
 		{"other environment", "vm", "cluster", "on_demand", "infiniband", 8, 8, 64},
 		{"other deployment", "bare_metal", "fleet", "on_demand", "infiniband", 8, 8, 64},
-		{"other market", "bare_metal", "cluster", "reserved", "infiniband", 8, 8, 64},
+		{"other market", "bare_metal", "cluster", "spot", "infiniband", 8, 8, 64},
 		{"other network", "bare_metal", "cluster", "on_demand", "private_network", 8, 8, 64},
 		{"other family", "bare_metal", "cluster", "on_demand", "infiniband", 8, 8, 64},
 		{"other nodes", "bare_metal", "cluster", "on_demand", "infiniband", 4, 8, 32},
@@ -367,7 +386,7 @@ func TestGpuSearchChecksTheRequestedShape(t *testing.T) {
 			if tc.nodes == math.MaxInt {
 				in.Nodes, in.GpusPerNode = tc.nodes, tc.perNode
 			}
-			match := recordedMatch(t, "physical-b300-review")
+			match := unknownClusterMatch()
 			match["environment"], match["deployment"], match["purchasingModel"] = tc.environment, tc.deployment, tc.market
 			match["network"].(map[string]any)["interconnect"] = tc.network
 			hardware := match["hardware"].(map[string]any)

@@ -470,18 +470,11 @@ type GpuOperationRecord struct {
 	ResourceID   string               `json:"resourceId"`
 	ResourceType string               `json:"resourceType"`
 	Action       string               `json:"action"`
+	State        string               `json:"state"`
 	Status       string               `json:"status"`
 	ErrorMessage *string              `json:"errorMessage"`
 	Failure      *GpuOperationFailure `json:"failure"`
 	CompletedAt  *string              `json:"completedAt"`
-}
-
-// GpuOperationFailure mirrors types.OperationFailure on the wire record.
-type GpuOperationFailure struct {
-	Code    string `json:"code"`
-	Actor   string `json:"actor"`
-	Message string `json:"message"`
-	Next    string `json:"next"`
 }
 
 // GpuUsageCharge is one immutable billing window.

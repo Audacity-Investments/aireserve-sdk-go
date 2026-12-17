@@ -273,7 +273,13 @@ func noCapacityError(base types.APIError) *types.NoCapacityError {
 	if json.Unmarshal(raw, &details) == nil {
 		out.Reason = details.Reason
 		out.CheapestEligibleUsdPerHour = details.CheapestEligibleUsdPerHour
-		out.Alternatives = details.Alternatives
+		// Machine alternatives are complete selections on Failure, not
+		// container price suggestions with an empty rate.
+		for _, alternative := range details.Alternatives {
+			if alternative.TotalRunningUsdPerHour != "" {
+				out.Alternatives = append(out.Alternatives, alternative)
+			}
+		}
 	}
 	return out
 }
