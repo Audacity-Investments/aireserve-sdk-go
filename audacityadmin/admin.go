@@ -877,7 +877,7 @@ func (a *ComputeAdmin) GetGpuClusterLogs(ctx context.Context, input map[string]a
 	return a.c.call(ctx, "get_gpu_cluster_logs", input)
 }
 
-// GetGpuMachine — One GPU machine in detail: state, image, ports, volume, and how to connect (SSH command, exposed URLs) (read).
+// GetGpuMachine — Get a GPU instance's state, capabilities, image, ports, volume and connection details (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - podId (required): Machine id from list_gpu_machines
@@ -915,7 +915,7 @@ func (a *ComputeAdmin) LaunchGpuAllocation(ctx context.Context, input map[string
 	return a.c.call(ctx, "launch_gpu_allocation", input)
 }
 
-// LaunchGpuCluster — Launch a multi-node GPU cluster from a quoteId or a request, at the live price the result reports; bills hourly once every node runs, until terminated (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// LaunchGpuCluster — Launch a GPU cluster from a quoteId or a request. Compute billing starts once every node is verified running (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - accelerator: GPU model; required unless quoteId is given
@@ -940,7 +940,7 @@ func (a *ComputeAdmin) LaunchGpuCluster(ctx context.Context, input map[string]an
 	return a.c.call(ctx, "launch_gpu_cluster", input)
 }
 
-// LaunchGpuInstance — Launch a GPU machine from a quoteId or a request, at the live price the result reports; bills the organization's wallet hourly from now (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// LaunchGpuInstance — Launch a GPU instance from a quoteId or a request. Compute billing starts when the instance is confirmed running (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - accelerator: GPU model; required unless quoteId is given
@@ -948,7 +948,7 @@ func (a *ComputeAdmin) LaunchGpuCluster(ctx context.Context, input map[string]an
 //   - region: Placement region; omit for anywhere
 //   - name: Machine name
 //   - image: Container image (default: the platform's CUDA + SSH image)
-//   - diskGb: Ephemeral root disk in GB (default 50) — destroyed on stop and terminate
+//   - diskGb: Root disk in GiB (default 50). Termination erases it. Stop keeps it only when capabilities.stopPreservesRootDisk is true.
 //   - storage: Create persistent storage with the machine. Mutually exclusive with volumeId
 //   - volumeId: Attach an EXISTING persistent volume (from list_gpu_volumes); placement is pinned to where it lives
 //   - volumeMountPath: Where the volume mounts inside the container (default /workspace)
@@ -1071,7 +1071,7 @@ func (a *ComputeAdmin) QuoteGpuCluster(ctx context.Context, input map[string]any
 //   - region: Placement region; omit for anywhere
 //   - name: Machine name
 //   - image: Container image (default: the platform's CUDA + SSH image)
-//   - diskGb: Ephemeral root disk in GB (default 50) — destroyed on stop and terminate
+//   - diskGb: Root disk in GiB (default 50). Termination erases it. Stop keeps it only when capabilities.stopPreservesRootDisk is true.
 //   - storage: Create persistent storage with the machine. Mutually exclusive with volumeId
 //   - volumeId: Attach an EXISTING persistent volume (from list_gpu_volumes); placement is pinned to where it lives
 //   - volumeMountPath: Where the volume mounts inside the container (default /workspace)
@@ -1154,7 +1154,7 @@ func (a *ComputeAdmin) SetGpuClusterRecovery(ctx context.Context, input map[stri
 	return a.c.call(ctx, "set_gpu_cluster_recovery", input)
 }
 
-// StartGpuMachine — Start a stopped GPU machine (hourly billing resumes) (write).
+// StartGpuMachine — Start a stopped GPU instance. Compute billing resumes when the instance is confirmed running (write).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - podId (required): Machine id from list_gpu_machines
@@ -1162,7 +1162,7 @@ func (a *ComputeAdmin) StartGpuMachine(ctx context.Context, input map[string]any
 	return a.c.call(ctx, "start_gpu_machine", input)
 }
 
-// StopGpuMachine — Stop a running GPU machine (GPU billing pauses; the root disk is lost, a persistent volume is kept; start_gpu_machine resumes) (write).
+// StopGpuMachine — Stop a GPU instance. Compute billing pauses on confirmed stop. Persistent volumes keep billing. The root disk survives only if get_gpu_machine reports capabilities.stopPreservesRootDisk as true (write).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - podId (required): Machine id from list_gpu_machines
