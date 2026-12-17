@@ -147,9 +147,11 @@ fmt.Println(final.Status, final.TerminatedAt, final.Billing.BillingImpact)
 
 ### GPU retries and failures
 
-GETs use the client's retry policy. The SDK sends each mutation once.
-Keep the `IdempotencyKey` on the operation handle. If the
-response is lost or the receipt is incomplete, use `errors.As` to get the sent
+GETs use the client's retry policy. The SDK does not retry mutations, but
+Go's HTTP transport can resend a keyed request on a reused connection if
+it closes before a response. The resend carries the same `Idempotency-Key`.
+Save `op.IdempotencyKey`. If the response is lost or the receipt is
+incomplete, use `errors.As` to get the sent
 key from `*aireserveruntime.GpuMutationError`. Retry only the identical request
 with that key, even after quote expiry. `WaitAllocation` uses one deadline for
 polls, retries and readback (one hour by default; `WaitOptions` uses milliseconds).
@@ -158,8 +160,13 @@ polls, retries and readback (one hour by default; `WaitOptions` uses millisecond
 The same details are on `*types.OperationFailedError` from a wait and on
 `*types.APIError` for an immediate GPU refusal. Check `Failure.Phase`, `Reason`,
 `MemberIDs`, `Next`, `BillingImpact`, `Reference`, `Retryable`, `RetryAfterSeconds`
-and `Alternatives`. Older operations can omit retry advice. A timeout ends the
-wait, not the operation. Resume with `client.Gpu.Operations.Wait(ctx, op.ID, opts)`.
+and `Alternatives`. Older operations can omit retry advice.
+
+A timeout ends the wait, not the operation. With the original handle, call
+`op.WaitAllocation(freshCtx, opts)` again to get the allocation and final
+billing state. With only the operation ID, use
+`client.Gpu.Operations.Wait(freshCtx, operationID, opts)` and then fetch
+the resource separately, for example `client.Gpu.Machines.Get(freshCtx, record.ResourceID)`.
 
 ---
 
