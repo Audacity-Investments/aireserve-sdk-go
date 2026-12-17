@@ -52,6 +52,7 @@ type Outcome struct {
 	OK      bool            `json:"ok"`
 	Summary string          `json:"summary"`
 	Message string          `json:"message"`
+	Code    string          `json:"code,omitempty"`
 	Data    json.RawMessage `json:"data,omitempty"`
 	// Secret is a one-time secret the operation minted. Store it now; it is never shown again.
 	Secret    string `json:"secret,omitempty"`
@@ -118,10 +119,12 @@ type Client struct {
 	ComputeRuntime *ComputeRuntimeAdmin
 	Containers     *ContainersAdmin
 	Files          *FilesAdmin
+	Guardrails     *GuardrailsAdmin
 	Members        *MembersAdmin
 	ModelsRouting  *ModelsRoutingAdmin
 	OrgSettings    *OrgSettingsAdmin
 	Personal       *PersonalAdmin
+	Scim           *ScimAdmin
 	TeamsBudgets   *TeamsBudgetsAdmin
 	TraceExport    *TraceExportAdmin
 	Training       *TrainingAdmin
@@ -162,10 +165,12 @@ func New(opts Options) (*Client, error) {
 	c.ComputeRuntime = &ComputeRuntimeAdmin{c: c}
 	c.Containers = &ContainersAdmin{c: c}
 	c.Files = &FilesAdmin{c: c}
+	c.Guardrails = &GuardrailsAdmin{c: c}
 	c.Members = &MembersAdmin{c: c}
 	c.ModelsRouting = &ModelsRoutingAdmin{c: c}
 	c.OrgSettings = &OrgSettingsAdmin{c: c}
 	c.Personal = &PersonalAdmin{c: c}
+	c.Scim = &ScimAdmin{c: c}
 	c.TeamsBudgets = &TeamsBudgetsAdmin{c: c}
 	c.TraceExport = &TraceExportAdmin{c: c}
 	c.Training = &TrainingAdmin{c: c}
@@ -240,20 +245,27 @@ func (c *Client) post(ctx context.Context, opID string, body map[string]json.Raw
 		return nil, &Error{Code: "invalid_input", Message: err.Error()}
 	}
 	raw, status, err := c.do(ctx, http.MethodPost, adminAPIPrefix+"/"+opID, payload)
-	if err != nil {
+	// A 404 may be either an executed not_found or a refusal (unknown_op).
+	if err != nil && status != http.StatusNotFound {
 		return nil, err
 	}
 	var answer callAnswer
-	if err := json.Unmarshal(raw, &answer); err != nil || strings.TrimSpace(answer.Summary) == "" {
-		return nil, &Error{Code: "http_error", Status: status, Message: "malformed outcome"}
-	}
+	valid := json.Unmarshal(raw, &answer) == nil && strings.TrimSpace(answer.Summary) != ""
 	if status == 428 {
-		if answer.Status != "needs_confirmation" || strings.TrimSpace(answer.ConfirmToken) == "" {
+		if !valid || answer.Status != "needs_confirmation" || strings.TrimSpace(answer.ConfirmToken) == "" {
 			return nil, &Error{Code: "http_error", Status: status, Message: "malformed confirmation"}
 		}
 		return nil, &ConfirmationRequired{Summary: answer.Summary, ConfirmNote: answer.ConfirmNote, ConfirmToken: answer.ConfirmToken}
 	}
-	if answer.Status != "executed" || answer.ExecutedOK == nil || answer.ExecutedMessage == nil || *answer.ExecutedOK != (status == http.StatusOK) {
+	expectedCode := ""
+	if status == http.StatusNotFound {
+		expectedCode = "not_found"
+	}
+	if !valid || answer.Status != "executed" || answer.ExecutedOK == nil || answer.ExecutedMessage == nil ||
+		*answer.ExecutedOK != (status == http.StatusOK) || answer.Code != expectedCode {
+		if err != nil {
+			return nil, err
+		}
 		return nil, &Error{Code: "http_error", Status: status, Message: "malformed outcome"}
 	}
 	answer.OK, answer.Message = *answer.ExecutedOK, *answer.ExecutedMessage
@@ -325,7 +337,7 @@ func (c *Client) do(ctx context.Context, method, path string, payload []byte) ([
 		msg = http.StatusText(res.StatusCode)
 	}
 	retry := retryAfter(res.Header.Get("Retry-After"))
-	return nil, res.StatusCode, &Error{Code: code, Status: res.StatusCode, Message: msg, RetryAfterSeconds: retry}
+	return body, res.StatusCode, &Error{Code: code, Status: res.StatusCode, Message: msg, RetryAfterSeconds: retry}
 }
 
 // AnalyticsAdmin groups the analytics operations.
@@ -421,7 +433,9 @@ func (a *ApiKeysAdmin) CheckCopilotKeyTraffic(ctx context.Context, input map[str
 // ConnectCloudAccount — Connect (or replace) the organization's own Google Cloud project, Azure AI Foundry resource or AWS account, so the catalog's models on that cloud run on its credential and bill $0 here (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
 //   - platform (required): The cloud: vertex (Google Cloud Vertex AI), azure-foundry (Azure AI Foundry), bedrock (Amazon Bedrock)
+//   - createOnly: Refuse to replace an existing credential, even if it was added after planning.
 //   - authKind (required): How the secret signs in. vertex + service-account: secret = the whole downloaded JSON key file; needs location. azure-foundry + entra: secret = the Entra app's client secret; needs tenantId, entraClientId, subscriptionId, resourceGroup, accountName, host. azure-foundry + api-key: secret = the resource key (azure-foundry) or the Amazon Bedrock API key (bedrock); needs host. bedrock + api-key: secret = the resource key (azure-foundry) or the Amazon Bedrock API key (bedrock); needs region. bedrock + access-key: secret = the IAM secret access key; needs region, accessKeyId.
 //   - secret (required): The credential as the user gave it. Two-step confirmation sends the same input on both calls. On execution the credential is checked against the cloud and stored encrypted; never returned by any read. For vertex, the whole downloaded service-account JSON key file.
 //   - host: azure-foundry: the resource's endpoint or hostname. Omit for vertex and bedrock (derived).
@@ -443,9 +457,31 @@ func (a *ApiKeysAdmin) ConnectCloudAccount(ctx context.Context, input map[string
 //   - name (required): Human-readable key name, e.g. 'CI pipeline'
 //   - category: Grouping label; managed connect-flow categories are refused
 //   - userId: Bind the key to this member for attribution and user-scope quota; omit for an org-scoped key
-//   - computeAccess: Compute permission for GPU infrastructure and training (default manage). Capped silently by the key's shape: a key bound to a member reads at most
+//   - computeAccess: Compute permission for GPU infrastructure and training (default manage, capped by role). Custom workspace keys always require none.
+//   - endCustomerId: Make this a customer key: every request on it is booked under this end customer id (your own identifier, 1–128 characters). Organization-scoped only — cannot be combined with userId
+//   - byokMode: Whose credential serves inference: inherit the default, disabled for platform only, preferred for eligible customer keys, or required to refuse platform billing
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
+//   - limitUsd: Dollar amount the key may spend per window (whole cents); null = no limit of its own
+//   - limitReset: When the key's spend counter starts over: daily (UTC), weekly (Monday 00:00 UTC), monthly (the 1st, UTC); null = never, everything the key ever spent counts
+//   - expiresAt: ISO 8601 instant after which the key is refused (401 api_key_expired); must be in the future; null = never expires
+//   - tags: Key/value labels for filtering and reporting (at most 5); they change nothing about what the key may do
+//   - requestsPerMinute: Requests the key may make per calendar minute; null = no limit of its own
+//   - requestsPerDay: Requests the key may make per UTC day; null = no limit of its own
+//   - tokensPerMinute: Tokens (prompt plus completion, as the usage row counts them) the key may use per calendar minute; checked before a request against what the window already holds, so one request can overshoot it; null = no limit of its own
+//   - tokensPerDay: Tokens the key may use per UTC day; checked the same way as tokensPerMinute; null = no limit of its own
+//   - ipAllowlist: IPv4/IPv6 addresses or CIDR ranges allowed from creation; null or [] = any address
+//   - allowedCountries: ISO 3166-1 alpha-2 countries allowed from creation; null or [] = any country the organization allows
+//   - paused: true = refuse traffic until resumed; default false
 func (a *ApiKeysAdmin) CreateClientApiKey(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "create_client_api_key", input)
+}
+
+// CreateCredentialWorkspace — Create an empty credential workspace for inference keys, provider keys and cloud accounts (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Platform admins only. Otherwise omit.
+//   - name (required)
+func (a *ApiKeysAdmin) CreateCredentialWorkspace(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "create_credential_workspace", input)
 }
 
 // CreateTeamApiKey — Create a team-scoped API key (the secret is shown once, in the card) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired; returns a one-time secret in Secret).
@@ -455,19 +491,41 @@ func (a *ApiKeysAdmin) CreateClientApiKey(ctx context.Context, input map[string]
 //   - name (required): Human-readable key name
 //   - category: Grouping label; managed connect-flow categories are refused
 //   - computeAccess: Compute permission for GPU infrastructure and training (default none). A team key reads at most, as in the portal
+//   - byokMode: Whose credential serves inference: inherit the default, disabled for platform only, preferred for eligible customer keys, or required to refuse platform billing
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
+//   - limitUsd: Dollar amount the key may spend per window (whole cents); null = no limit of its own
+//   - limitReset: When the key's spend counter starts over: daily (UTC), weekly (Monday 00:00 UTC), monthly (the 1st, UTC); null = never, everything the key ever spent counts
+//   - expiresAt: ISO 8601 instant after which the key is refused (401 api_key_expired); must be in the future; null = never expires
+//   - tags: Key/value labels for filtering and reporting (at most 5); they change nothing about what the key may do
+//   - requestsPerMinute: Requests the key may make per calendar minute; null = no limit of its own
+//   - requestsPerDay: Requests the key may make per UTC day; null = no limit of its own
+//   - tokensPerMinute: Tokens (prompt plus completion, as the usage row counts them) the key may use per calendar minute; checked before a request against what the window already holds, so one request can overshoot it; null = no limit of its own
+//   - tokensPerDay: Tokens the key may use per UTC day; checked the same way as tokensPerMinute; null = no limit of its own
+//   - ipAllowlist: IPv4/IPv6 addresses or CIDR ranges allowed from creation; null or [] = any address
+//   - allowedCountries: ISO 3166-1 alpha-2 countries allowed from creation; null or [] = any country the organization allows
+//   - paused: true = refuse traffic until resumed; default false
 func (a *ApiKeysAdmin) CreateTeamApiKey(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "create_team_api_key", input)
+}
+
+// DeleteCredentialWorkspace — Delete an empty custom credential workspace. Existing credentials or key history prevent deletion (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Platform admins only. Otherwise omit.
+//   - workspaceId (required)
+func (a *ApiKeysAdmin) DeleteCredentialWorkspace(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "delete_credential_workspace", input)
 }
 
 // DisconnectCloudAccount — Disconnect the organization's account on one cloud; the catalog's models on that cloud return to platform accounts and standard billing (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
 //   - platform (required): The cloud: vertex (Google Cloud Vertex AI), azure-foundry (Azure AI Foundry), bedrock (Amazon Bedrock)
 func (a *ApiKeysAdmin) DisconnectCloudAccount(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "disconnect_cloud_account", input)
 }
 
-// GetClientApiKey — Read one organization API key by id — name, masked key, scope, paused and revoked state, last use; never the secret (admins) (read).
+// GetClientApiKey — Read one organization API key by id — name, masked key, scope, paused and revoked state, spend limit and what remains of it, expiry, tags, last use; never the secret (admins) (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - keyId (required): Key id from create_client_api_key or list_client_api_keys
@@ -494,22 +552,38 @@ func (a *ApiKeysAdmin) GetClientApiKeyUsage(ctx context.Context, input map[strin
 // GetCloudAccount — Read the organization's connected account on one cloud: identifiers and credential suffix, never the credential; a cloud without an account answers not found (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
 //   - platform (required): The cloud: vertex (Google Cloud Vertex AI), azure-foundry (Azure AI Foundry), bedrock (Amazon Bedrock)
 func (a *ApiKeysAdmin) GetCloudAccount(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "get_cloud_account", input)
 }
 
+// GetCredentialWorkspace — Read one credential workspace and its direct user and team grants, not implicit access (admins) (read).
+// Input fields:
+//   - clientId: Platform admins only. Otherwise omit.
+//   - workspaceId (required)
+func (a *ApiKeysAdmin) GetCredentialWorkspace(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "get_credential_workspace", input)
+}
+
 // GetProviderKey — Read the organization's own key for one provider: the last characters and when it was set, never the key; a provider without a key answers not found (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
 //   - provider (required): The provider whose models the key covers: openai (OpenAI), anthropic (Anthropic), grok (xAI (Grok)), deepseek (DeepSeek), kimi (Moonshot (Kimi))
 func (a *ApiKeysAdmin) GetProviderKey(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "get_provider_key", input)
 }
 
-// ListClientApiKeys — List the organization's API keys — ids, masked key, scope, status, last use (admins) (read).
+// ListClientApiKeys — List the organization's API keys — ids, masked key, scope, status, spend limit, expiry, tags, last use; filter by team, member or tag (admins) (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
+//   - teamId: Only keys attributed to this team
+//   - userId: Only keys bound to this member
+//   - tag: Only keys carrying this tag: `team` for any value, `team:billing` for exactly that value (case-insensitive)
+//   - includeRevoked: Include revoked keys (default false)
+//   - includeExpired: Include keys past their expiry (default false)
 func (a *ApiKeysAdmin) ListClientApiKeys(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "list_client_api_keys", input)
 }
@@ -517,13 +591,23 @@ func (a *ApiKeysAdmin) ListClientApiKeys(ctx context.Context, input map[string]a
 // ListCloudAccounts — The organization's connected cloud accounts (Google Cloud Vertex AI, Azure AI Foundry, Amazon Bedrock): identifiers and credential suffix, never the credential (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
 func (a *ApiKeysAdmin) ListCloudAccounts(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "list_cloud_accounts", input)
+}
+
+// ListCredentialWorkspaces — List credential workspaces in the organization, 25 per page. These are not compute workspaces (admins) (read).
+// Input fields:
+//   - clientId: Platform admins only. Otherwise omit.
+//   - page
+func (a *ApiKeysAdmin) ListCredentialWorkspaces(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "list_credential_workspaces", input)
 }
 
 // ListProviderKeys — The organization's own provider API keys (bring-your-own-key): provider and last four characters only, never the key (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
 func (a *ApiKeysAdmin) ListProviderKeys(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "list_provider_keys", input)
 }
@@ -531,9 +615,19 @@ func (a *ApiKeysAdmin) ListProviderKeys(ctx context.Context, input map[string]an
 // RemoveProviderKey — Remove the organization's own key for one provider; its traffic returns to platform keys and standard billing (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
 //   - provider (required): The provider whose models the key covers: openai (OpenAI), anthropic (Anthropic), grok (xAI (Grok)), deepseek (DeepSeek), kimi (Moonshot (Kimi))
 func (a *ApiKeysAdmin) RemoveProviderKey(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "remove_provider_key", input)
+}
+
+// RenameCredentialWorkspace — Rename a custom credential workspace without moving or replacing any keys (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Platform admins only. Otherwise omit.
+//   - workspaceId (required)
+//   - name (required)
+func (a *ApiKeysAdmin) RenameCredentialWorkspace(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "rename_credential_workspace", input)
 }
 
 // RevokeClientApiKey — Revoke any of the organization's API keys (irreversible; admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
@@ -544,6 +638,15 @@ func (a *ApiKeysAdmin) RevokeClientApiKey(ctx context.Context, input map[string]
 	return a.c.call(ctx, "revoke_client_api_key", input)
 }
 
+// SetApiKeyByokMode — Choose which credentials may serve this key's inference requests without replacing the API key (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - keyId (required)
+//   - byokMode (required): Whose credential serves inference: inherit the default, disabled for platform only, preferred for eligible customer keys, or required to refuse platform billing
+func (a *ApiKeysAdmin) SetApiKeyByokMode(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_api_key_byok_mode", input)
+}
+
 // SetApiKeyCompaction — Turn always-on context compaction on or off for an organization API key (admins) (write).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
@@ -551,6 +654,25 @@ func (a *ApiKeysAdmin) RevokeClientApiKey(ctx context.Context, input map[string]
 //   - enabled (required): true = compact ALL traffic on the key
 func (a *ApiKeysAdmin) SetApiKeyCompaction(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "set_api_key_compaction", input)
+}
+
+// SetApiKeyExpiry — Set, move or clear an organization API key's expiry: after that instant requests on the key are refused (401 api_key_expired) until an admin sets a new one (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - keyId (required): Key id from list_client_api_keys
+//   - expiresAt (required): ISO 8601 instant after which the key is refused (401 api_key_expired); must be in the future; null = never expires
+func (a *ApiKeysAdmin) SetApiKeyExpiry(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_api_key_expiry", input)
+}
+
+// SetApiKeyLimit — Set or clear an organization API key's own spend limit: a dollar amount per day, week or month, or in total; a null amount clears it (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - keyId (required): Key id from list_client_api_keys
+//   - limitUsd (required): Dollar amount the key may spend per window (whole cents); null = no limit of its own
+//   - limitReset: When the key's spend counter starts over: daily (UTC), weekly (Monday 00:00 UTC), monthly (the 1st, UTC); null = never, everything the key ever spent counts
+func (a *ApiKeysAdmin) SetApiKeyLimit(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_api_key_limit", input)
 }
 
 // SetApiKeyNetworkRules — Set or clear an organization API key's network rules: the source IP/CIDR allowlist and the country allowlist; a list left out is kept, null or [] clears it (admins) (write).
@@ -572,13 +694,69 @@ func (a *ApiKeysAdmin) SetApiKeyPaused(ctx context.Context, input map[string]any
 	return a.c.call(ctx, "set_api_key_paused", input)
 }
 
+// SetApiKeyRateLimit — Set or clear an organization API key's own rate limits: requests and tokens per minute and per UTC day, each a whole number or null to clear it; a field left out keeps the key's current limit (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - keyId (required): Key id from list_client_api_keys
+//   - requestsPerMinute: Requests the key may make per calendar minute; null = clear it; leave out to keep it
+//   - requestsPerDay: Requests the key may make per UTC day; null = clear it; leave out to keep it
+//   - tokensPerMinute: Tokens (prompt plus completion, as the usage row counts them) the key may use per calendar minute; checked before a request against what the window already holds, so one request can overshoot it; null = clear it; leave out to keep it
+//   - tokensPerDay: Tokens the key may use per UTC day; checked the same way as tokensPerMinute; null = clear it; leave out to keep it
+func (a *ApiKeysAdmin) SetApiKeyRateLimit(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_api_key_rate_limit", input)
+}
+
+// SetApiKeyTags — Replace an organization API key's tags — up to five key/value labels for filtering and reporting; an empty list clears them (admins) (write).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - keyId (required): Key id from list_client_api_keys
+//   - tags (required): FULL replacement list of key/value labels (at most 5; names unique, case-insensitively); [] clears the tags
+func (a *ApiKeysAdmin) SetApiKeyTags(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_api_key_tags", input)
+}
+
+// SetCredentialWorkspaceGrant — Grant or remove one member's or team's direct access to a custom credential workspace (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - workspaceId (required)
+//   - subjectKind (required)
+//   - subjectId (required)
+//   - granted (required)
+//   - clientId: Platform admins only. Otherwise omit.
+//   - createOnly
+func (a *ApiKeysAdmin) SetCredentialWorkspaceGrant(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_credential_workspace_grant", input)
+}
+
 // SetProviderKey — Bring (or rotate) the organization's own API key for one provider, so that provider's traffic runs on it and bills $0 here (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
 //   - provider (required): The provider whose models the key covers: openai (OpenAI), anthropic (Anthropic), grok (xAI (Grok)), deepseek (DeepSeek), kimi (Moonshot (Kimi))
+//   - createOnly: Refuse to replace an existing credential, even if it was added after planning.
+//   - expectedPolicy: The five eligibility fields from get_provider_key. If set, refuse the write if the key is gone or the policy has changed.
+//   - enabled: Pause or resume this provider credential without rotating it
+//   - allowedTeamIds: Eligible team IDs, or null for any team
+//   - allowedUserIds: Eligible member IDs, or null for any member
+//   - allowedApiKeyIds: Eligible inference key IDs, or null for any key
+//   - allowedModels: Exact final model IDs eligible for this credential, or null for any model
 //   - key (required): The provider's API key as the user gave it, sent once and stored encrypted; never returned by any read. To rotate, call again with the new key.
 func (a *ApiKeysAdmin) SetProviderKey(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "set_provider_key", input)
+}
+
+// SetProviderKeyPolicy — Pause, resume or restrict an existing provider credential without replacing the secret. All filters must match (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - enabled (required): Pause or resume this provider credential without rotating it
+//   - allowedTeamIds (required): Eligible team IDs, or null for any team
+//   - allowedUserIds (required): Eligible member IDs, or null for any member
+//   - allowedApiKeyIds (required): Eligible inference key IDs, or null for any key
+//   - allowedModels (required): Exact final model IDs eligible for this credential, or null for any model
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - workspaceId: Custom credential workspace ID from list_credential_workspaces. Omit for the default workspace.
+//   - provider (required): The provider whose models the key covers: openai (OpenAI), anthropic (Anthropic), grok (xAI (Grok)), deepseek (DeepSeek), kimi (Moonshot (Kimi))
+//   - expectedPolicy: The five eligibility fields from get_provider_key. If set, refuse the write if the key is gone or the policy has changed.
+func (a *ApiKeysAdmin) SetProviderKeyPolicy(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_provider_key_policy", input)
 }
 
 // TestApiKey — Send a one-token test ping through an API key — verifies auth, model policy, caps, and the provider (a real metered call) (write).
@@ -650,7 +828,7 @@ func (a *ComputeAdmin) DeleteGpuVolume(ctx context.Context, input map[string]any
 
 // GetGpuAllocation — Inspect a machine, fleet or machine cluster: progress, node IDs and generations, nextActions, health, billing and recovery guidance. Access details are separate (read).
 // Input fields:
-//   - collection (required): machines for a VM or physical server, fleets for independent workers, machine-clusters for connected machines.
+//   - collection (required): machines for a single VM, fleets for independent workers, machine-clusters for an on-demand private network or GPU fabric.
 //   - id (required): Resource ID from the matching list or launch receipt.
 func (a *ComputeAdmin) GetGpuAllocation(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "get_gpu_allocation", input)
@@ -658,7 +836,7 @@ func (a *ComputeAdmin) GetGpuAllocation(ctx context.Context, input map[string]an
 
 // GetGpuAllocationConnections — Read authorized SSH access for a GPU allocation. If unavailable follow the reason and next action, never guess an address (read).
 // Input fields:
-//   - collection (required): machines for a VM or physical server, fleets for independent workers, machine-clusters for connected machines.
+//   - collection (required): machines for a single VM, fleets for independent workers, machine-clusters for an on-demand private network or GPU fabric.
 //   - id (required): Resource ID from the matching list or launch receipt.
 func (a *ComputeAdmin) GetGpuAllocationConnections(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "get_gpu_allocation_connections", input)
@@ -666,7 +844,7 @@ func (a *ComputeAdmin) GetGpuAllocationConnections(ctx context.Context, input ma
 
 // GetGpuAllocationEvents — Read a page of provisioning and lifecycle events, not application logs. Resume from nextCursor (read).
 // Input fields:
-//   - collection (required): machines for a VM or physical server, fleets for independent workers, machine-clusters for connected machines.
+//   - collection (required): machines for a single VM, fleets for independent workers, machine-clusters for an on-demand private network or GPU fabric.
 //   - id (required): Resource ID from the matching list or launch receipt.
 //   - cursor
 func (a *ComputeAdmin) GetGpuAllocationEvents(ctx context.Context, input map[string]any) (*Outcome, error) {
@@ -675,7 +853,7 @@ func (a *ComputeAdmin) GetGpuAllocationEvents(ctx context.Context, input map[str
 
 // GetGpuAllocationInventory — Get authorized node inventory for a GPU allocation in JSON, hosts, SSH config or Ansible format (read).
 // Input fields:
-//   - collection (required): machines for a VM or physical server, fleets for independent workers, machine-clusters for connected machines.
+//   - collection (required): machines for a single VM, fleets for independent workers, machine-clusters for an on-demand private network or GPU fabric.
 //   - id (required): Resource ID from the matching list or launch receipt.
 //   - format
 func (a *ComputeAdmin) GetGpuAllocationInventory(ctx context.Context, input map[string]any) (*Outcome, error) {
@@ -723,22 +901,16 @@ func (a *ComputeAdmin) GetGpuOperation(ctx context.Context, input map[string]any
 	return a.c.call(ctx, "get_gpu_operation", input)
 }
 
-// GetGpuReservation — Read the status, versioned terms, expiry, billing consequences and next step for one capacity request. No acceptance or booking through these tools (read).
-// Input fields:
-//   - id (required): Resource ID from the matching list or launch receipt.
-func (a *ComputeAdmin) GetGpuReservation(ctx context.Context, input map[string]any) (*Outcome, error) {
-	return a.c.call(ctx, "get_gpu_reservation", input)
-}
-
-// LaunchGpuAllocation — Launch the reviewed quoteId for a machine, fleet or machine cluster. Supply registered organization SSH key IDs only and reuse the same idempotencyKey on retries (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// LaunchGpuAllocation — Launch a reviewed quoteId with registered organization SSH key IDs. Use non-sensitive labels only where supported. Reuse the same idempotencyKey and exact arguments after a lost response (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - quoteId (required)
 //   - name
+//   - labels: Up to eight non-sensitive cost labels for this launch. Never put credentials in labels.
 //   - interruptionAcknowledged
 //   - minimumBillingAcknowledged
-//   - collection (required): machines for a VM or physical server, fleets for independent workers, machine-clusters for connected machines.
+//   - collection (required): machines for a single VM, fleets for independent workers, machine-clusters for an on-demand private network or GPU fabric.
 //   - idempotencyKey (required): One unique key per intent. Reuse it unchanged on all retries, including after a timeout.
-//   - sshKeyIds: Registered organization key IDs from the SSH Keys page or `aireserve gpu ssh-keys list`. Never ask for key material.
+//   - sshKeyIds (required): Registered organization key IDs from the SSH Keys page or `aireserve gpu ssh-keys list`. Never ask for key material.
 func (a *ComputeAdmin) LaunchGpuAllocation(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "launch_gpu_allocation", input)
 }
@@ -793,7 +965,7 @@ func (a *ComputeAdmin) LaunchGpuInstance(ctx context.Context, input map[string]a
 
 // ListGpuAllocations — List this organization's GPU machines, fleets or machine clusters, including state, progress and costs. Continue with nextCursor (read).
 // Input fields:
-//   - collection (required): machines for a VM or physical server, fleets for independent workers, machine-clusters for connected machines.
+//   - collection (required): machines for a single VM, fleets for independent workers, machine-clusters for an on-demand private network or GPU fabric.
 //   - cursor: nextCursor from the previous page.
 func (a *ComputeAdmin) ListGpuAllocations(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "list_gpu_allocations", input)
@@ -830,13 +1002,6 @@ func (a *ComputeAdmin) ListGpuOffers(ctx context.Context, input map[string]any) 
 	return a.c.call(ctx, "list_gpu_offers", input)
 }
 
-// ListGpuReservations — List the organization's capacity requests, offers and confirmed reservations. Continue with nextCursor (read).
-// Input fields:
-//   - cursor: nextCursor from the previous page.
-func (a *ComputeAdmin) ListGpuReservations(ctx context.Context, input map[string]any) (*Outcome, error) {
-	return a.c.call(ctx, "list_gpu_reservations", input)
-}
-
 // ListGpuVolumes — The organization's persistent GPU volumes: size, region, hourly storage rate, whether it can grow in place, state, which machine has it attached (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
@@ -844,7 +1009,7 @@ func (a *ComputeAdmin) ListGpuVolumes(ctx context.Context, input map[string]any)
 	return a.c.call(ctx, "list_gpu_volumes", input)
 }
 
-// QuoteGpuAllocation — Quote a GPU machine, fleet or machine cluster with the search filters. A spot order needs maxHourlyPrice for the whole order. Use the existing instance or cluster tools for single or connected containers (read).
+// QuoteGpuAllocation — Quote on_demand GPU machines, fleets or private or fabric clusters. Only single VMs and VM fleets support spot, with maxHourlyPrice for the whole order. Use instance or cluster tools for single or connected containers (read).
 // Input fields:
 //   - environment (required)
 //   - deployment (required)
@@ -854,6 +1019,11 @@ func (a *ComputeAdmin) ListGpuVolumes(ctx context.Context, input map[string]any)
 //   - nodes (required)
 //   - gpusPerNode (required)
 //   - minMemoryGb
+//   - minVcpus: Minimum vCPUs per VM, not per GPU.
+//   - minRamGiB: Minimum system memory per VM, in GiB.
+//   - minBootDiskGiB: Minimum total boot disk per VM, including the OS. The quote gives the allocated size.
+//   - minLocalNvmeGiB: Require verified, ephemeral local NVMe on every VM.
+//   - publicIp: Management address on each VM, independent of the cluster peer network.
 //   - region
 //   - interconnect
 //   - osProfile
@@ -863,9 +1033,8 @@ func (a *ComputeAdmin) ListGpuVolumes(ctx context.Context, input map[string]any)
 //   - maxHourlyPrice
 //   - minReadyNodes
 //   - maintainTarget
-//   - reservationId
-//   - resizeFleetId: Resize an existing fleet only. Omit storage and do not use the reserved purchasing model. This quote cannot launch a new fleet.
-//   - collection (required): machines for a VM or physical server, fleets for independent workers, machine-clusters for connected machines.
+//   - resizeFleetId: Resize an existing fleet only. Omit storage. This quote cannot launch a new fleet.
+//   - collection (required): machines for a single VM, fleets for independent workers, machine-clusters for an on-demand private network or GPU fabric.
 func (a *ComputeAdmin) QuoteGpuAllocation(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "quote_gpu_allocation", input)
 }
@@ -924,18 +1093,6 @@ func (a *ComputeAdmin) RecoverGpuCluster(ctx context.Context, input map[string]a
 	return a.c.call(ctx, "recover_gpu_cluster", input)
 }
 
-// RequestGpuReservation — Watch on-demand GPU availability until a requested start or request reserved terms. Specify the selection, absolute start time, hours, total USD budget and optional flexibility. Does not buy or guarantee capacity (write).
-// Input fields:
-//   - selection (required)
-//   - startAt (required)
-//   - durationHours (required)
-//   - budgetUsd (required)
-//   - flexibility
-//   - idempotencyKey (required): One unique key per intent. Reuse it unchanged on all retries, including after a timeout.
-func (a *ComputeAdmin) RequestGpuReservation(ctx context.Context, input map[string]any) (*Outcome, error) {
-	return a.c.call(ctx, "request_gpu_reservation", input)
-}
-
 // ResizeGpuFleet — Change a fleet's target with a new reviewed fleet quoteId and the current fleet generation (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - quoteId (required)
@@ -952,7 +1109,7 @@ func (a *ComputeAdmin) ResizeGpuFleet(ctx context.Context, input map[string]any)
 //   - action (required)
 //   - expectedGeneration (required)
 //   - dataLossAcknowledged
-//   - collection (required): machines for a VM or physical server, fleets for independent workers, machine-clusters for connected machines.
+//   - collection (required): machines for a single VM, fleets for independent workers, machine-clusters for an on-demand private network or GPU fabric.
 //   - id (required): Resource ID from the matching list or launch receipt.
 //   - nodeId
 //   - idempotencyKey (required): One unique key per intent. Reuse it unchanged on all retries, including after a timeout.
@@ -960,7 +1117,7 @@ func (a *ComputeAdmin) RunGpuNodeAction(ctx context.Context, input map[string]an
 	return a.c.call(ctx, "run_gpu_node_action", input)
 }
 
-// SearchGpuOffers — Filter GPU offers by environment, deployment, purchase model, shape, region, memory, network, storage and budget. Check coverage and status; assisted capacity is request-only (read).
+// SearchGpuOffers — Search GPU offers with the exact hardware, network, storage and price requirements. Start with on_demand. Spot needs a whole-order cap and a single VM or VM fleet. Check coverage, exclusions and alternatives (read).
 // Input fields:
 //   - environment (required)
 //   - deployment (required)
@@ -970,6 +1127,11 @@ func (a *ComputeAdmin) RunGpuNodeAction(ctx context.Context, input map[string]an
 //   - nodes (required)
 //   - gpusPerNode (required)
 //   - minMemoryGb
+//   - minVcpus: Minimum vCPUs per VM, not per GPU.
+//   - minRamGiB: Minimum system memory per VM, in GiB.
+//   - minBootDiskGiB: Minimum total boot disk per VM, including the OS. The quote gives the allocated size.
+//   - minLocalNvmeGiB: Require verified, ephemeral local NVMe on every VM.
+//   - publicIp: Management address on each VM, independent of the cluster peer network.
 //   - region
 //   - interconnect
 //   - osProfile
@@ -979,7 +1141,6 @@ func (a *ComputeAdmin) RunGpuNodeAction(ctx context.Context, input map[string]an
 //   - maxHourlyPrice
 //   - minReadyNodes
 //   - maintainTarget
-//   - reservationId
 func (a *ComputeAdmin) SearchGpuOffers(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "search_gpu_offers", input)
 }
@@ -1011,7 +1172,7 @@ func (a *ComputeAdmin) StopGpuMachine(ctx context.Context, input map[string]any)
 
 // TerminateGpuAllocation — Cancel provisioning or release the entire GPU machine, fleet or machine cluster. Individual members cannot be deleted (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
-//   - collection (required): machines for a VM or physical server, fleets for independent workers, machine-clusters for connected machines.
+//   - collection (required): machines for a single VM, fleets for independent workers, machine-clusters for an on-demand private network or GPU fabric.
 //   - id (required): Resource ID from the matching list or launch receipt.
 //   - idempotencyKey (required): One unique key per intent. Reuse it unchanged on all retries, including after a timeout.
 func (a *ComputeAdmin) TerminateGpuAllocation(ctx context.Context, input map[string]any) (*Outcome, error) {
@@ -1648,6 +1809,95 @@ func (a *FilesAdmin) ListOrgFiles(ctx context.Context, input map[string]any) (*O
 	return a.c.call(ctx, "list_org_files", input)
 }
 
+// GuardrailsAdmin groups the guardrails operations.
+type GuardrailsAdmin struct{ c *Client }
+
+// GetApiKeyGuardrails — Read one API key's request guardrails: what the key declares itself, what holds for requests made with it after the organization, its team and its owner, and where each mode comes from (admins) (read).
+// Input fields:
+//   - keyId (required): Key id from list_client_api_keys
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *GuardrailsAdmin) GetApiKeyGuardrails(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "get_api_key_guardrails", input)
+}
+
+// GetMemberGuardrails — Read one person's request guardrails: what is declared for them, what holds for their requests after the organization and their team's chain, and where each mode comes from (admins) (read).
+// Input fields:
+//   - userId (required): User id from list_org_users or get-org-directory
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *GuardrailsAdmin) GetMemberGuardrails(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "get_member_guardrails", input)
+}
+
+// GetOrgGuardrails — Read the organization's request guardrails: the mode for secrets, personal data and prompt injection (off, audit, redact, block) and the prompt injection allowlist, which every team, person and key starts from (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *GuardrailsAdmin) GetOrgGuardrails(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "get_org_guardrails", input)
+}
+
+// GetTeamGuardrails — Read one team's request guardrails: what the team declares itself, what holds for it and its sub-teams after the organization and the teams above it, and where each mode comes from (admins) (read).
+// Input fields:
+//   - teamId (required): Team id from get-org-directory
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *GuardrailsAdmin) GetTeamGuardrails(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "get_team_guardrails", input)
+}
+
+// ListGuardrailRules — List the organization's request guardrails and every team, person and API key that declares guardrails of its own, each with what it declares and what holds for it (admins) (read).
+// Input fields:
+//   - page: Page of 25 rows, from 1
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *GuardrailsAdmin) ListGuardrailRules(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "list_guardrail_rules", input)
+}
+
+// SetApiKeyGuardrails — Tighten request guardrails for one API key, on top of what reaches it: a mode for secrets, personal data or prompt injection, or allowlist phrases; null sets a category back to inherit (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - keyId (required): Key id from list_client_api_keys
+//   - secrets: Secrets (API keys, tokens, private keys): off, audit, redact or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - pii: Personal data (emails, phone numbers, card and national id numbers): off, audit, redact or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - injection: Prompt injection (instruction overrides, prompt extraction): off, audit or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - injectionAllowlist: Phrases this level adds to the prompt injection allowlist, up to 50 of up to 200 characters; they are added to the phrases inherited from above. Replaces this level's own phrases; null drops them.
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *GuardrailsAdmin) SetApiKeyGuardrails(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_api_key_guardrails", input)
+}
+
+// SetMemberGuardrails — Tighten request guardrails for one person: a mode for secrets, personal data or prompt injection, or allowlist phrases; null sets a category back to inherit (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - userId (required): User id from list_org_users or get-org-directory
+//   - secrets: Secrets (API keys, tokens, private keys): off, audit, redact or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - pii: Personal data (emails, phone numbers, card and national id numbers): off, audit, redact or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - injection: Prompt injection (instruction overrides, prompt extraction): off, audit or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - injectionAllowlist: Phrases this level adds to the prompt injection allowlist, up to 50 of up to 200 characters; they are added to the phrases inherited from above. Replaces this level's own phrases; null drops them.
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *GuardrailsAdmin) SetMemberGuardrails(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_member_guardrails", input)
+}
+
+// SetOrgGuardrails — Set the organization's request guardrails: a mode for secrets, personal data and prompt injection (off, audit, redact, block) and the prompt injection allowlist; a category left out keeps its mode (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - secrets: Secrets (API keys, tokens, private keys): off, audit, redact or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - pii: Personal data (emails, phone numbers, card and national id numbers): off, audit, redact or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - injection: Prompt injection (instruction overrides, prompt extraction): off, audit or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - injectionAllowlist: Phrases this level adds to the prompt injection allowlist, up to 50 of up to 200 characters; they are added to the phrases inherited from above. Replaces this level's own phrases; null drops them.
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *GuardrailsAdmin) SetOrgGuardrails(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_org_guardrails", input)
+}
+
+// SetTeamGuardrails — Tighten request guardrails for a team and everything under it: a mode for secrets, personal data or prompt injection, or allowlist phrases; null sets a category back to inherit (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - teamId (required): Team id from get-org-directory
+//   - secrets: Secrets (API keys, tokens, private keys): off, audit, redact or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - pii: Personal data (emails, phone numbers, card and national id numbers): off, audit, redact or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - injection: Prompt injection (instruction overrides, prompt extraction): off, audit or block. A mode declares it at this level; null sets it back to inherit the level above. A level can only tighten: a looser mode than what reaches it is kept as declared and ignored.
+//   - injectionAllowlist: Phrases this level adds to the prompt injection allowlist, up to 50 of up to 200 characters; they are added to the phrases inherited from above. Replaces this level's own phrases; null drops them.
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *GuardrailsAdmin) SetTeamGuardrails(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_team_guardrails", input)
+}
+
 // MembersAdmin groups the members operations.
 type MembersAdmin struct{ c *Client }
 
@@ -1888,6 +2138,24 @@ func (a *ModelsRoutingAdmin) ListDataRules(ctx context.Context, input map[string
 	return a.c.call(ctx, "list_data_rules", input)
 }
 
+// ListModels — List the organization's chat model catalog: each model's id, name, maker, serving provider, live pricing and whether the organization's governance blocks it, with the default model and lock; filter by maker, serving provider or text (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - maker: Only models by this maker: an exact model-maker registry label, as the maker lists take it (e.g. Anthropic)
+//   - provider: Only models this serving provider serves: a serving-provider slug, as the provider lists take it (e.g. together)
+//   - q: Only models whose id or name contains this text (case-insensitive)
+//   - includeBlocked: Keep models the organization's governance blocks, flagged blocked: true (default true); false lists only what members may use
+func (a *ModelsRoutingAdmin) ListModels(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "list_models", input)
+}
+
+// ListServingProviders — List the serving providers the organization's provider lists and the provider preference can name: each slug with its display label and whether it serves a same-weights family (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *ModelsRoutingAdmin) ListServingProviders(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "list_serving_providers", input)
+}
+
 // SetAllowedProviders — Allow ONLY the given serving providers for the whole organization, for every model; [] clears it (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - providers (required): FULL replacement list of allowed serving providers; one of: alibaba, anthropic, azure, bach, baseten, bedrock, bytedance, cerebras, dashscope, deepinfra, deepseek, fal, fireworks, gemini, gmicloud, grok, groq, higgsfield, inworld, kimi, miorouter, mistral, mulerouter, novita, nvidia_nim, openai, openrouter, pearl, perplexity, streamlake, tencent, tensormesh, together, venice, vertex, wavespeed. [] allows every provider again
@@ -2096,6 +2364,27 @@ func (a *OrgSettingsAdmin) ConfirmClassification(ctx context.Context, input map[
 	return a.c.call(ctx, "confirm_classification", input)
 }
 
+// CreateFederationPolicy — Add a workload identity policy so a CI runner (GitHub Actions, GitLab, any OIDC issuer) can obtain a short-lived management token with no stored secret (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - name (required): Label for the policy, unique in the organization, e.g. "Deploy from main"
+//   - issuer (required): OIDC issuer (https URL): https://token.actions.githubusercontent.com for GitHub Actions, https://gitlab.com for GitLab
+//   - audience (required): The aud claim the runner's token must carry; https://api.aireserve.com is the convention
+//   - subjectPattern (required): Exact sub claim, or a glob where * matches any run of characters (including / and :), e.g. repo:acme/infra:ref:refs/heads/main or repo:acme/*. Must start with a literal prefix.
+//   - scopes: Permissions of each minted token; default mcp:read and mcp:write
+//   - maxTokenMinutes: Lifetime of each minted token in minutes; default 60, at most 720
+func (a *OrgSettingsAdmin) CreateFederationPolicy(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "create_federation_policy", input)
+}
+
+// DeleteFederationPolicy — Delete a workload identity policy; runners matching it can no longer obtain tokens (admins; tokens already minted keep their short life) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - policyId (required): Policy id from list_federation_policies
+func (a *OrgSettingsAdmin) DeleteFederationPolicy(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "delete_federation_policy", input)
+}
+
 // DismissAttentionItems — Dismiss every current needs-attention item (recurring issues resurface) (admins) (write).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
@@ -2119,12 +2408,27 @@ func (a *OrgSettingsAdmin) GetClassificationSummary(ctx context.Context, input m
 	return a.c.call(ctx, "get_classification_summary", input)
 }
 
+// GetFederationPolicy — Read one workload identity policy by id (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - policyId (required): Policy id from list_federation_policies
+func (a *OrgSettingsAdmin) GetFederationPolicy(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "get_federation_policy", input)
+}
+
 // GetMemberChatHistory — Read one person's chat history — their own setting, what reaches them from their team, and what applies to their chat (admins, and managers for the people in their own teams) (read).
 // Input fields:
 //   - userId (required): User id from list_org_users or get-org-directory
 //   - clientId: Target organization id — platform admins only; omit otherwise
 func (a *OrgSettingsAdmin) GetMemberChatHistory(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "get_member_chat_history", input)
+}
+
+// GetModelJurisdictionPolicy — Read the organization's model origin and processing restrictions (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *OrgSettingsAdmin) GetModelJurisdictionPolicy(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "get_model_jurisdiction_policy", input)
 }
 
 // GetNeedsAttention — What needs an admin's eyes today (budget alerts, stale keys, spend spikes) (read).
@@ -2141,7 +2445,7 @@ func (a *OrgSettingsAdmin) GetOrgBranding(ctx context.Context, input map[string]
 	return a.c.call(ctx, "get_org_branding", input)
 }
 
-// GetOrgSettings — Read the organization's settings in one call: the org context and instructions (text and whether applied), content logging and retention, the four data rules, and the compaction default (admins) (read).
+// GetOrgSettings — Read the organization's settings in one call: the org context and instructions (text and whether applied), content logging and retention, the four data rules, the compaction default and whether classification is on (admins) (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 func (a *OrgSettingsAdmin) GetOrgSettings(ctx context.Context, input map[string]any) (*Outcome, error) {
@@ -2182,6 +2486,13 @@ func (a *OrgSettingsAdmin) ListChatHistoryRules(ctx context.Context, input map[s
 //   - cursor: nextCursor from the previous page
 func (a *OrgSettingsAdmin) ListClassificationRecords(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "list_classification_records", input)
+}
+
+// ListFederationPolicies — List the organization's workload identity policies: the rules that let a CI runner trade its OIDC token for a short-lived management token (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *OrgSettingsAdmin) ListFederationPolicies(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "list_federation_policies", input)
 }
 
 // ListNeedsInputClassifications — List API keys, teams, and users whose business-function classification awaits an admin's answer (read).
@@ -2225,6 +2536,14 @@ func (a *OrgSettingsAdmin) SetClassificationEnabled(ctx context.Context, input m
 	return a.c.call(ctx, "set_classification_enabled", input)
 }
 
+// SetCompactionDefault — Turn the organization's context compaction default on or off: whether keyless (domain sign-in) traffic is compacted; API keys keep their own flag (admins) (write).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - enabled (required): true = compact keyless traffic by default
+func (a *OrgSettingsAdmin) SetCompactionDefault(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_compaction_default", input)
+}
+
 // SetContentLogging — Turn org-wide storage of prompt/response text on or off (admins) (write).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
@@ -2249,6 +2568,16 @@ func (a *OrgSettingsAdmin) SetContentRetention(ctx context.Context, input map[st
 //   - clientId: Target organization id — platform admins only; omit otherwise
 func (a *OrgSettingsAdmin) SetMemberChatHistory(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "set_member_chat_history", input)
+}
+
+// SetModelJurisdictionPolicy — Set both model jurisdiction allowlists. Pass the last read as expected. An empty list clears that restriction (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - allowedOriginCountries (required)
+//   - allowedProcessingRegions (required)
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - expected (required): The two lists returned by get_model_jurisdiction_policy
+func (a *OrgSettingsAdmin) SetModelJurisdictionPolicy(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_model_jurisdiction_policy", input)
 }
 
 // SetOrgDataRules — Turn the organization's data rules on or off: zero-retention providers only, and the blocks on models on PRC servers, models that may train on your data and models with unverified data retention (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
@@ -2356,6 +2685,124 @@ func (a *PersonalAdmin) SetDefaultModel(ctx context.Context, input map[string]an
 	return a.c.call(ctx, "set_default_model", input)
 }
 
+// ScimAdmin groups the scim operations.
+type ScimAdmin struct{ c *Client }
+
+// DisableScim — Switch SCIM provisioning off: revoke all provisioning tokens and pause group-based workspace access. Groups and mappings are kept (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *ScimAdmin) DisableScim(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "disable_scim", input)
+}
+
+// EnableScim — Turn on SCIM provisioning for the organization and mint the token the identity provider will hold, shown once; needs single sign-on first. Naming the admin group seeds its enterprise-admin mapping (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired; returns a one-time secret in Secret).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - idpKind (required): okta, entra (Microsoft Entra ID) or custom (any SCIM 2.0 client)
+//   - adminGroupDisplayName: The identity provider group whose members run the organization, as the IdP names it
+//   - adminGroupExternalId: That group's id at the identity provider (Entra object id); optional, matched when the group is pushed
+//   - roleMappingEnabled: Apply organization-role mappings from the first push; needs adminGroupDisplayName. Default false
+func (a *ScimAdmin) EnableScim(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "enable_scim", input)
+}
+
+// GetScimDirectory — Read the organization's SCIM provisioning connection: whether it is on, the identity provider, the SCIM base URL, the current token's prefix, role mapping, how many people and groups the identity provider manages, and what stops it being enabled (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *ScimAdmin) GetScimDirectory(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "get_scim_directory", input)
+}
+
+// GetScimGroupMapping — Read one group-to-team mapping by id; an id outside the organization answers not found (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - mappingId (required): Mapping id from list_scim_group_mappings or set_scim_group_mapping
+func (a *ScimAdmin) GetScimGroupMapping(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "get_scim_group_mapping", input)
+}
+
+// ListScimGroupMappings — List all group-to-team mappings, their precedence and home placement counts (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *ScimAdmin) ListScimGroupMappings(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "list_scim_group_mappings", input)
+}
+
+// ListScimGroups — List the groups the identity provider pushed, with member counts; filter by exact name or by the IdP's group id (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - displayName: Exact group name
+//   - externalId: The IdP's group id (Entra object id)
+func (a *ScimAdmin) ListScimGroups(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "list_scim_groups", input)
+}
+
+// ListScimOrgRoleMappings — List which identity provider group grants which organization role, with precedence, and whether role mapping is on (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *ScimAdmin) ListScimOrgRoleMappings(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "list_scim_org_role_mappings", input)
+}
+
+// ListScimSyncIssues — List SCIM sync issues: budget-blocked home team moves, competing organization roles and the last enterprise admin kept (admins) (read).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *ScimAdmin) ListScimSyncIssues(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "list_scim_sync_issues", input)
+}
+
+// RemoveScimGroupMapping — Remove a group-to-team mapping and its workspace access path. keepMembers only affects home team placement (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - mappingId (required): Mapping id from list_scim_group_mappings
+//   - keepMembers (required): Without another mapping, keep the current home team (true) or move to Unassigned (false)
+func (a *ScimAdmin) RemoveScimGroupMapping(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "remove_scim_group_mapping", input)
+}
+
+// RemoveScimOrgRoleMapping — Remove a group-to-organization-role mapping; the last enterprise-admin mapping is refused while role mapping is on (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - mappingId (required): Mapping id from list_scim_org_role_mappings
+func (a *ScimAdmin) RemoveScimOrgRoleMapping(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "remove_scim_org_role_mapping", input)
+}
+
+// RotateScimToken — Mint a new SCIM token for the identity provider, shown once; the current one keeps working for 24 hours (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired; returns a one-time secret in Secret).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+func (a *ScimAdmin) RotateScimToken(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "rotate_scim_token", input)
+}
+
+// SetScimGroupMapping — Map an identity provider group to an access team or update its home team precedence. All active mappings count for workspace access (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - groupId (required): Group id from list_scim_groups
+//   - teamId (required): Team id from get_team_allocations
+//   - precedence: Lower wins for the home team or organization role. All mapped teams count for workspace access. Default 100
+func (a *ScimAdmin) SetScimGroupMapping(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_scim_group_mapping", input)
+}
+
+// SetScimOrgRoleMapping — Map an identity provider group to an organization role (enterprise_admin, viewer or user); one mapping per group, so the same group again changes it. Applied while role mapping is on (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - groupId (required): Group id from list_scim_groups
+//   - role (required)
+//   - precedence: Lower wins for the home team or organization role. All mapped teams count for workspace access. Default 100
+func (a *ScimAdmin) SetScimOrgRoleMapping(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_scim_org_role_mapping", input)
+}
+
+// SetScimRoleMappingEnabled — Turn on or off whether identity provider groups set organization roles (enterprise admin, viewer, member); turning on needs an enterprise-admin mapping and applies at once (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// Input fields:
+//   - clientId: Target organization id — platform admins only; omit otherwise
+//   - enabled (required)
+func (a *ScimAdmin) SetScimRoleMappingEnabled(ctx context.Context, input map[string]any) (*Outcome, error) {
+	return a.c.call(ctx, "set_scim_role_mapping_enabled", input)
+}
+
 // TeamsBudgetsAdmin groups the teams-budgets operations.
 type TeamsBudgetsAdmin struct{ c *Client }
 
@@ -2417,7 +2864,7 @@ func (a *TeamsBudgetsAdmin) GetCustomerBudgetById(ctx context.Context, input map
 	return a.c.call(ctx, "get_customer_budget_by_id", input)
 }
 
-// GetTeam — Read one team by id — its name, parent, member count, allocation, team keys budget and spend (admins) (read).
+// GetTeam — Read one team by id — its name, parent, member count, allocation, team keys budget, rate limits and spend (admins) (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - teamId (required): Team id from create_team or get_team_allocations
@@ -2425,7 +2872,7 @@ func (a *TeamsBudgetsAdmin) GetTeam(ctx context.Context, input map[string]any) (
 	return a.c.call(ctx, "get_team", input)
 }
 
-// GetTeamAllocations — Read the budget allocation table: client cap, per-team allocations, spend, team keys budget and headroom, the Unassigned pool, and — with no organization budget and the wallet on — what team budgets still promise against the wallet (admins) (read).
+// GetTeamAllocations — Read the budget allocation table: client cap, per-team allocations, spend, team keys budget, rate limits and headroom, the Unassigned pool, and — with no organization budget and the wallet on — what team budgets still promise against the wallet (admins) (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 func (a *TeamsBudgetsAdmin) GetTeamAllocations(ctx context.Context, input map[string]any) (*Outcome, error) {
@@ -2517,11 +2964,15 @@ func (a *TeamsBudgetsAdmin) SetCustomerBudget(ctx context.Context, input map[str
 	return a.c.call(ctx, "set_customer_budget", input)
 }
 
-// SetTeamCap — Set a team's total budget allocation in USD, optionally with a team keys budget — with no organization budget and the wallet on, a raise must keep what team budgets promise within it (admins; team leads for teams strictly below their own) (write).
+// SetTeamCap — Set a team's total budget allocation in USD, optionally with a team keys budget and rate limits — with no organization budget and the wallet on, a raise must keep what team budgets promise within it (admins; team leads for teams strictly below their own) (write).
 // Input fields:
 //   - teamId (required): Team id from get-org-directory
 //   - budgetLimitUsd (required): Total allocation for the team's subtree, in USD
 //   - teamKeysBudgetUsd: Team keys budget to save in the same step, in USD (see set_team_keys_budget); null removes it. Omit to keep the one the team has
+//   - requestsPerMinute: Requests the team's people and keys together may make per calendar minute; null clears it, omit to keep the team's current limit
+//   - requestsPerDay: Requests the team may make per UTC day; null clears it, omit to keep the team's current limit
+//   - tokensPerMinute: Tokens (prompt plus completion) the team may use per calendar minute, checked before a request against what the window already holds so one request can overshoot it; null clears it, omit to keep the team's current limit
+//   - tokensPerDay: Tokens the team may use per UTC day, checked the same way as tokensPerMinute; null clears it, omit to keep the team's current limit
 //   - clientId: Target organization id — platform admins only; omit otherwise
 func (a *TeamsBudgetsAdmin) SetTeamCap(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "set_team_cap", input)
@@ -2553,12 +3004,14 @@ func (a *TeamsBudgetsAdmin) SetUserBossStatus(ctx context.Context, input map[str
 	return a.c.call(ctx, "set_user_boss_status", input)
 }
 
-// SetUserSpendCap — Set a member's personal spend cap in USD, optionally with request-rate limits — above $0 it comes out of their team's budget (or the Unassigned pool's), which must be set first (admins) (write).
+// SetUserSpendCap — Set a member's personal spend cap in USD, optionally with rate limits (the save replaces all four; one left out or null is none) — above $0 it comes out of their team's budget (or the Unassigned pool's), which must be set first (admins) (write).
 // Input fields:
 //   - userId (required): User id from get-org-directory
 //   - budgetLimitUsd (required): Lifetime spend cap in USD
-//   - requestsPerMinute: Optional request-per-minute limit
-//   - requestsPerDay: Optional request-per-day limit
+//   - requestsPerMinute: Requests the person may make per calendar minute; omit or null = no limit
+//   - requestsPerDay: Requests the person may make per UTC day; omit or null = no limit
+//   - tokensPerMinute: Tokens (prompt plus completion) the person may use per calendar minute, checked before a request against what the window already holds so one request can overshoot it; omit or null = no limit
+//   - tokensPerDay: Tokens the person may use per UTC day, checked the same way as tokensPerMinute; omit or null = no limit
 //   - clientId: Target organization id — platform admins only; omit otherwise
 func (a *TeamsBudgetsAdmin) SetUserSpendCap(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "set_user_spend_cap", input)
@@ -2567,23 +3020,36 @@ func (a *TeamsBudgetsAdmin) SetUserSpendCap(ctx context.Context, input map[strin
 // TraceExportAdmin groups the trace-export operations.
 type TraceExportAdmin struct{ c *Client }
 
-// AddTraceExportDestination — Start pushing the organization's per-request trace events to an OpenTelemetry collector, a signed webhook or Datadog Logs (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// AddTraceExportDestination — Add a trace destination, enabled or paused, with optional sampling and filters by API key, team, credential workspace and served model (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
-//   - kind (required): otlp (OpenTelemetry collector), webhook (signed JSON batches) or datadog (Datadog Logs)
+//   - kind (required): otlp (OpenTelemetry collector; with langfuseProjectId, the Langfuse v4 preset), webhook (signed JSON batches), datadog (Datadog Logs), langfuse (traces and generations on the Langfuse Ingestion API), s3 (hourly NDJSON objects in a bucket) or langsmith (llm runs in a project)
 //   - name (required): A label for the portal, e.g. "Honeycomb prod"
-//   - endpoint: otlp: collector base URL (https, public host); the gateway posts to <endpoint>/v1/traces
+//   - enabled: Default true. Set false to start paused: no live events until resumed.
+//   - endpoint: otlp: collector base URL (https, public host); the gateway posts to <endpoint>/v1/traces. langsmith: API base URL (default https://api.smith.langchain.com; EU https://eu.api.smith.langchain.com or a self-hosted one). s3: only for an S3-compatible store outside AWS (https://host[:port], no path); omit for Amazon S3
 //   - authHeader: otlp: header the secret is sent in (default Authorization: Bearer); e.g. x-honeycomb-team
+//   - langfuseProjectId: otlp, Langfuse v4 preset: the Langfuse project ID (in the project's URL after /project/). Send it with endpoint <Langfuse host>/api/public/otel and the project's secret key (sk-lf-…) in `secret`; the gateway sets Langfuse's own headers, so leave authHeader out: a request with both is refused
 //   - url: webhook: HTTPS URL that receives signed JSON batches
 //   - site: datadog: the Datadog site, e.g. datadoghq.com, datadoghq.eu, us5.datadoghq.com
 //   - service: datadog: `service` on every log entry (default aireserve)
 //   - tags: datadog: extra key:value tags
-//   - secret: The destination's auth secret, sent once and stored encrypted: the collector token (otlp, optional), the webhook signing secret (16+ chars, required) or the Datadog API key (required). Never returned by any read.
+//   - baseUrl: langfuse: the Langfuse host; default https://cloud.langfuse.com (Langfuse Cloud EU), https://us.cloud.langfuse.com for Cloud US, or a self-hosted one
+//   - publicKey: langfuse: the project's public key (pk-lf-…); the secret key goes in `secret`
+//   - bucket: s3: bucket name (lowercase, as AWS shows it)
+//   - region: s3: the bucket's region, e.g. us-east-1 (an S3-compatible store's signing region, e.g. auto, when endpoint is set)
+//   - prefix: s3: key prefix the hourly folders go under (default aireserve-traces/; a trailing slash is added)
+//   - project: langsmith: the tracing project (session) runs are filed under
+//   - samplingRate: Fraction of matching events to export, from 0 (none) to 1 (all). Omit to keep; null restores 1.
+//   - allowedApiKeyIds: Only events attributed to these organization API key UUIDs. Omit to keep; null clears this filter.
+//   - allowedTeamIds: Only events attributed to these exact organization team UUIDs. Omit to keep; null clears this filter.
+//   - allowedWorkspaceIds: Only these credential workspace UUIDs. The default workspace id is the organization id, including for keyless traffic. Omit to keep; null clears this filter.
+//   - allowedModels: Only these exact served model ids. All configured filters must match. Omit to keep; null clears this filter.
+//   - secret: The destination's auth secret, sent once and stored encrypted: the collector token (otlp, optional), the webhook signing secret (16+ chars), the Datadog API key, the Langfuse secret key (sk-lf-…), the S3 access key pair as one line ACCESS_KEY_ID:SECRET_ACCESS_KEY, or the LangSmith API key (lsv2_…). Required for every kind but otlp, and for otlp with langfuseProjectId. Never returned by any read.
 func (a *TraceExportAdmin) AddTraceExportDestination(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "add_trace_export_destination", input)
 }
 
-// GetTraceExportDestination — Read one trace export destination by id — kind, name, target settings, enabled state and delivery health; the secret is a four-character suffix at most (admins) (read).
+// GetTraceExportDestination — Read one trace export destination by id — kind, name, target settings, sampling rate, filters, enabled state and delivery health; the secret is a four-character suffix at most (admins) (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - destinationId (required): Destination id from list_trace_export_destinations
@@ -2591,7 +3057,7 @@ func (a *TraceExportAdmin) GetTraceExportDestination(ctx context.Context, input 
 	return a.c.call(ctx, "get_trace_export_destination", input)
 }
 
-// ListTraceExportDestinations — The organization's trace export destinations (OpenTelemetry collector, signed webhook, Datadog Logs) with delivery health; secrets as a four-character suffix at most (read).
+// ListTraceExportDestinations — The organization's trace export destinations (OpenTelemetry collector, signed webhook, Datadog Logs, Langfuse, Amazon S3, LangSmith) with delivery health; secrets as a four-character suffix at most (read).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 func (a *TraceExportAdmin) ListTraceExportDestinations(ctx context.Context, input map[string]any) (*Outcome, error) {
@@ -2634,18 +3100,30 @@ func (a *TraceExportAdmin) SetTraceExportDestinationEnabled(ctx context.Context,
 	return a.c.call(ctx, "set_trace_export_destination_enabled", input)
 }
 
-// UpdateTraceExportDestination — Rename a trace export destination, change where it points or its settings, or replace / clear its secret; the kind never changes (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
+// UpdateTraceExportDestination — Change a trace destination's name, target, sampling rate, API key, team, credential workspace or model filters, or replace / clear its secret; the kind never changes (admins) (write; high stakes: runs after the confirmation leg, see ConfirmationRequired).
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - destinationId (required): Destination id from list_trace_export_destinations
 //   - name: New label; omit to keep
-//   - endpoint: otlp: collector base URL (https, public host); the gateway posts to <endpoint>/v1/traces
+//   - endpoint: otlp: collector base URL (https, public host); the gateway posts to <endpoint>/v1/traces. langsmith: API base URL (default https://api.smith.langchain.com; EU https://eu.api.smith.langchain.com or a self-hosted one). s3: only for an S3-compatible store outside AWS (https://host[:port], no path); omit for Amazon S3
 //   - authHeader: otlp: header the secret is sent in (default Authorization: Bearer); e.g. x-honeycomb-team
+//   - langfuseProjectId: Langfuse v4 destinations only: the Langfuse project ID to move the destination to. A change of project or endpoint needs that project's secret key in `secret`; an update without `secret` keeps the stored key
 //   - url: webhook: HTTPS URL that receives signed JSON batches
 //   - site: datadog: the Datadog site, e.g. datadoghq.com, datadoghq.eu, us5.datadoghq.com
 //   - service: datadog: `service` on every log entry (default aireserve)
 //   - tags: datadog: extra key:value tags
-//   - secret: The destination's auth secret, sent once and stored encrypted: the collector token (otlp, optional), the webhook signing secret (16+ chars, required) or the Datadog API key (required). Never returned by any read.
+//   - baseUrl: langfuse: the Langfuse host; default https://cloud.langfuse.com (Langfuse Cloud EU), https://us.cloud.langfuse.com for Cloud US, or a self-hosted one
+//   - publicKey: langfuse: the project's public key (pk-lf-…); the secret key goes in `secret`
+//   - bucket: s3: bucket name (lowercase, as AWS shows it)
+//   - region: s3: the bucket's region, e.g. us-east-1 (an S3-compatible store's signing region, e.g. auto, when endpoint is set)
+//   - prefix: s3: key prefix the hourly folders go under (default aireserve-traces/; a trailing slash is added)
+//   - project: langsmith: the tracing project (session) runs are filed under
+//   - samplingRate: Fraction of matching events to export, from 0 (none) to 1 (all). Omit to keep; null restores 1.
+//   - allowedApiKeyIds: Only events attributed to these organization API key UUIDs. Omit to keep; null clears this filter.
+//   - allowedTeamIds: Only events attributed to these exact organization team UUIDs. Omit to keep; null clears this filter.
+//   - allowedWorkspaceIds: Only these credential workspace UUIDs. The default workspace id is the organization id, including for keyless traffic. Omit to keep; null clears this filter.
+//   - allowedModels: Only these exact served model ids. All configured filters must match. Omit to keep; null clears this filter.
+//   - secret: A new auth secret to replace the stored one, sent once and stored encrypted: the collector token (otlp, optional), the webhook signing secret (16+ chars), the Datadog API key, the Langfuse secret key (sk-lf-…), the S3 access key pair as one line ACCESS_KEY_ID:SECRET_ACCESS_KEY, or the LangSmith API key (lsv2_…). Omit to keep the stored one. Required when a Langfuse destination's endpoint or base URL, project ID or public key changes. Never returned by any read.
 //   - clearSecret: otlp only: remove the stored secret (collector without auth)
 func (a *TraceExportAdmin) UpdateTraceExportDestination(ctx context.Context, input map[string]any) (*Outcome, error) {
 	return a.c.call(ctx, "update_trace_export_destination", input)
