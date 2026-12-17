@@ -58,6 +58,12 @@ func (s gpuAllocations) quote(ctx context.Context, input *GpuSelection, resizeID
 	if input.Deployment != gpuProducts[s.resource].deployment || (input.Environment == "container" && s.resource != resourceFleets) {
 		return nil, &types.SdkError{Message: "GPU selection does not match this collection"}
 	}
+	// Search can explain unsupported sizes. Both new orders and resize quotes
+	// are bounded by the target size, not the stock needed to reach it.
+	if input.Environment == "vm" && (s.resource == resourceFleets && input.Nodes > 25 ||
+		s.resource == resourceMachineClusters && input.Nodes > 8) {
+		return nil, &types.SdkError{Message: "VM quotes support up to 25 fleet workers or 8 cluster nodes"}
+	}
 	if strings.TrimSpace(input.Accelerator) == "" && input.AcceleratorFamily == "" {
 		return nil, &types.SdkError{Message: "a GPU quote needs an accelerator or accelerator family"}
 	}
@@ -76,21 +82,22 @@ func (s gpuAllocations) quote(ctx context.Context, input *GpuSelection, resizeID
 	// The signed quote echoes the entire selection. An alternative, even at
 	// a lower price, is never an acceptable replacement for that intent.
 	if !validQuoteID(out.QuoteID) || out.ExpiresAt == "" || !sameGpuID(out.ResizeFleetID, resizeID) ||
-		!reflect.DeepEqual(out.Selection, body.GpuSelection) || !out.matchesProduct(s.resource) ||
-		!out.Storage.matches(input.Storage) || !out.Price.withinLimit(input) ||
-		(input.OSProfile != "" && (out.ImageProfile == nil || out.ImageProfile.ID != input.OSProfile)) {
+		!reflect.DeepEqual(out.Selection, body.GpuSelection) || !out.matchesProduct(s.resource, false) {
 		return nil, &types.SdkError{Message: "GPU quote does not match the requested configuration or price ceiling"}
 	}
 	return &out, nil
 }
 
-func (a *GpuAllocationTerms) matchesProduct(resource gpuResource) bool {
+func (a *GpuAllocationTerms) matchesProduct(resource gpuResource, handedOver bool) bool {
 	product := gpuProducts[resource]
-	return a.Kind == product.kind && a.Deployment == product.deployment && a.Deployment == a.Selection.Deployment &&
-		a.Environment == a.Selection.Environment && (resource == resourceFleets || a.Environment != "container") &&
-		a.PurchasingModel == a.Selection.PurchasingModel && a.Price.TotalRunningUsdPerHour != "" &&
-		a.Hardware.matches(&a.Selection, a.Accelerator) && a.Network.matches(&a.Selection) &&
-		a.Capabilities.supports(&a.Selection) && a.CapacityBasis != "" && (a.AvailableNodes == nil || *a.AvailableNodes >= 0)
+	s := &a.Selection
+	return a.Kind == product.kind && a.Deployment == product.deployment && a.Deployment == s.Deployment &&
+		a.Environment == s.Environment && (resource == resourceFleets || a.Environment != "container") &&
+		a.PurchasingModel == s.PurchasingModel && (s.PurchasingModel != "spot" || s.MaxHourlyPrice != "") &&
+		a.Hardware.matches(s, a.Accelerator, true) && a.Network.matches(s) &&
+		a.Storage.matches(s.Storage, handedOver) && a.Price.withinLimit(s) &&
+		(s.OSProfile == "" || a.ImageProfile != nil && a.ImageProfile.ID == s.OSProfile) &&
+		a.Capabilities.supports(s) && a.CapacityBasis != "" && (a.AvailableNodes == nil || *a.AvailableNodes >= 0)
 }
 
 func validQuoteID(id string) bool { return strings.TrimSpace(id) != "" && len(id) <= 65_536 }

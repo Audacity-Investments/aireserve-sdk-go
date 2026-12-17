@@ -239,7 +239,8 @@ func TestGpuNodeActionsAndFleetResize(t *testing.T) {
 	s := vmSelection()
 	s.Nodes, s.Deployment = 3, "fleet"
 	quote := vmQuote(s, "fleet")
-	quote["resizeFleetId"] = vmID
+	// A resize from two workers to three needs only one new worker in stock.
+	quote["resizeFleetId"], quote["availableNodes"] = vmID, 1
 	client, rs := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
 		"POST /v1/gpu/machines/" + vmID + "/actions":                      gpuJSON(202, vmReceipt("machine", "action")),
 		"POST /v1/gpu/fleets/" + vmID + "/nodes/node-0/actions":           gpuJSON(202, vmReceipt("fleet", "action")),
@@ -270,7 +271,8 @@ func TestGpuNodeActionsAndFleetResize(t *testing.T) {
 		t.Fatalf("cluster member action: %+v, %v", rs.last(), err)
 	}
 	q, err := gpu.Fleets.QuoteResize(ctx, " "+strings.ToUpper(vmID)+" ", &s)
-	if err != nil || q.ResizeFleetID != vmID || rs.last().Body["resizeFleetId"] != strings.ToUpper(vmID) || rs.last().Body["nodes"] != float64(3) {
+	if err != nil || q.ResizeFleetID != vmID || q.AvailableNodes == nil || *q.AvailableNodes != 1 ||
+		rs.last().Body["resizeFleetId"] != strings.ToUpper(vmID) || rs.last().Body["nodes"] != float64(3) {
 		t.Fatalf("resize quote: %+v, %v", q, err)
 	}
 	op, err := gpu.Fleets.Resize(ctx, strings.ToUpper(vmID), &aireserveruntime.ResizeFleetInput{

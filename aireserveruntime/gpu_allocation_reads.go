@@ -63,7 +63,9 @@ func (s gpuAllocations) Get(ctx context.Context, id string) (*GpuAllocation, err
 }
 
 func (a *GpuAllocation) validFor(resource gpuResource) bool {
-	if !a.matchesProduct(resource) || validateGpuSelection(&a.Selection) != nil ||
+	// ReadyAt records first handover and remains set after release.
+	handedOver := strings.TrimSpace(deref(a.ReadyAt)) != ""
+	if validateGpuSelection(&a.Selection) != nil || !a.matchesProduct(resource, handedOver) ||
 		a.Status == "" || a.Generation < 1 || a.Phase == "" || a.Nodes == nil || a.NextActions == nil ||
 		a.Progress.TargetNodes < 1 || a.Billing.BilledSeconds < 0 || !gpuSearchUSD.MatchString(a.Billing.MeteredUsd) {
 		return false

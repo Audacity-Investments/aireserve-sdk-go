@@ -222,6 +222,7 @@ func (h *GpuHardware) matchesFamily(accelerator *string, requested string) bool 
 var (
 	gpuSearchUSD    = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{6}$`)
 	gpuSearchBudget = regexp.MustCompile(`^[0-9]{1,7}(\.[0-9]{1,6})?$`)
+	gpuModelMemory  = regexp.MustCompile(`_([0-9]+)GB$`)
 )
 
 // A null JSON value leaves a previously decoded Go string untouched. Decode
@@ -314,17 +315,22 @@ func (p *GpuAllocationPrice) withinLimit(s *GpuSelection) bool {
 	total := gpuMicros(p.TotalRunningUsdPerHour)
 	compute := gpuMicros(p.ComputeUsdPerHour)
 	storage := gpuMicros(p.StorageUsdPerHour)
-	if compute <= 0 || total != compute+gpuMicros(p.BootAndNetworkUsdPerHour)+storage {
+	if compute <= 0 || (storage > 0) != (s.Storage != nil) || total != compute+gpuMicros(p.BootAndNetworkUsdPerHour)+storage {
+		return false
+	}
+	// Only a volume named in the original selection already bills separately.
+	// A new volume still counts toward the cap after acquiring its ID.
+	if s.Storage != nil && s.Storage.VolumeID != "" {
+		total -= storage
+	}
+	if p.MaxHourlyPrice != "" && total > gpuMicros(p.MaxHourlyPrice) {
 		return false
 	}
 	if s.MaxHourlyPrice == "" {
 		return true
 	}
-	if s.Storage != nil && s.Storage.VolumeID != "" {
-		total -= storage // Existing storage already bills separately.
-	}
 	limit := gpuMicros(s.MaxHourlyPrice)
-	return total > 0 && total <= limit && (p.MaxHourlyPrice == "" || gpuMicros(p.MaxHourlyPrice) <= limit)
+	return total <= limit && (p.MaxHourlyPrice == "" || gpuMicros(p.MaxHourlyPrice) <= limit)
 }
 
 // Only alternatives may change the requested shape. RDMA is a family of
@@ -333,21 +339,41 @@ func (m *GpuSearchMatch) validFor(s *GpuSelection) bool {
 	return slices.Contains([]string{"available", "limited", "sold_out", "unknown", "stale", "unavailable", "unsupported"}, m.Status) &&
 		m.Reason != "" && m.Next != "" && m.CapacityBasis != "" && m.Capabilities.supports(s) &&
 		m.Environment == s.Environment && m.Deployment == s.Deployment && m.PurchasingModel == s.PurchasingModel &&
-		m.Hardware.matches(s, m.Accelerator) && m.Network.matches(s) && m.Storage.matches(s.Storage) &&
+		m.Hardware.matches(s, m.Accelerator, m.Status == "available") && m.Network.matches(s) && m.Storage.matches(s.Storage, false) &&
 		(s.OSProfile == "" || m.ImageProfile != nil && m.ImageProfile.ID == s.OSProfile) &&
 		(m.AvailableNodes == nil || *m.AvailableNodes >= 0) &&
-		(m.Status != "available" || m.Price.withinLimit(s))
+		(m.Price == nil && m.Status != "available" || m.Price.withinLimit(s))
 }
 
-// Only an existing volume identified in both the request and the offer can
-// be excluded from a whole-order ceiling.
-func (a *GpuAllocationStorage) matches(disk *GpuSelectionStorage) bool {
+func (a *GpuAllocationStorage) matches(disk *GpuSelectionStorage, handedOver bool) bool {
 	if disk == nil {
 		return a == nil
 	}
-	return a != nil && a.Class == disk.Class && sameGpuID(a.VolumeID, disk.VolumeID) &&
-		(disk.SizeGiB == 0 || a.AllocatedGiB == disk.SizeGiB) && a.AllocatedGiB >= disk.MinGiB &&
-		(disk.Growable == nil || !*disk.Growable || a.Growable)
+	scope := "per_machine"
+	if disk.Class == "shared" {
+		scope = "group"
+	}
+	if a == nil || a.Class != disk.Class || a.Scope != scope || !a.SurvivesTerminate ||
+		(disk.Growable != nil && *disk.Growable && !a.Growable) || a.AllocatedGiB < a.RequestedGiB {
+		return false
+	}
+	for _, size := range []int{a.RequestedGiB, a.AllocatedGiB, a.BillableGiB, a.StepGiB} {
+		if size == 0 || !validOptionalGiB(size) {
+			return false
+		}
+	}
+	if disk.VolumeID != "" {
+		return sameGpuID(a.VolumeID, disk.VolumeID)
+	}
+	// New storage is identified by size until delivery. Handover may add
+	// an ID, but never replaces the original size or growth requirements.
+	if a.VolumeID != "" && (!handedOver || !validGpuID(a.VolumeID)) {
+		return false
+	}
+	if disk.SizeGiB != 0 {
+		return a.RequestedGiB == disk.SizeGiB && a.AllocatedGiB == disk.SizeGiB
+	}
+	return a.RequestedGiB == disk.MinGiB
 }
 
 func (c *GpuAllocationCapabilities) supports(s *GpuSelection) bool {
@@ -371,7 +397,7 @@ func (n *GpuNetwork) matches(s *GpuSelection) bool {
 	return n.Scope == scope && (network == s.Interconnect || s.Interconnect == "rdma" && (network == "infiniband" || network == "roce"))
 }
 
-func (h *GpuHardware) matches(s *GpuSelection, accelerator *string) bool {
+func (h *GpuHardware) matches(s *GpuSelection, accelerator *string, available bool) bool {
 	if (s.Accelerator != "" && deref(accelerator) != s.Accelerator) || !h.matchesFamily(accelerator, s.AcceleratorFamily) {
 		return false
 	}
@@ -380,10 +406,22 @@ func (h *GpuHardware) matches(s *GpuSelection, accelerator *string) bool {
 		h.TotalGpus <= 0 || h.TotalGpus%h.Nodes != 0 || h.TotalGpus/h.Nodes != h.GpusPerNode {
 		return false
 	}
+	// An exact public ID such as B300_288GB promises a per-GPU floor.
+	// A family prefix makes no such promise, and discovery may lack stock.
+	memory := s.MinMemoryGb
+	if available && s.Accelerator != "" {
+		if match := gpuModelMemory.FindStringSubmatch(s.Accelerator); match != nil {
+			gb, err := strconv.Atoi(match[1])
+			if err != nil {
+				return false
+			}
+			memory = max(memory, gb)
+		}
+	}
 	meets := func(actual *int, minimum int) bool {
 		return actual == nil && minimum == 0 || actual != nil && *actual > 0 && *actual >= minimum
 	}
 	return meets(h.VCPUs, s.MinVCPUs) && meets(h.RAMGiB, s.MinRAMGiB) &&
 		meets(h.BootDiskGiB, s.MinBootDiskGiB) && meets(h.LocalNVMeGiB, s.MinLocalNVMeGiB) &&
-		(s.MinMemoryGb == 0 || h.ReportedMemoryGbPerGpu != nil && *h.ReportedMemoryGbPerGpu >= float64(s.MinMemoryGb))
+		(memory == 0 || h.ReportedMemoryGbPerGpu != nil && *h.ReportedMemoryGbPerGpu >= float64(memory))
 }
