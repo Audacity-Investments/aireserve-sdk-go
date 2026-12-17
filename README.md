@@ -48,8 +48,8 @@ client := aireserveruntime.New(aireserveruntime.Options{})
 selection := &aireserveruntime.GpuSelection{
     Environment: "vm", Deployment: "single", PurchasingModel: "on_demand",
     Nodes: 1, GpusPerNode: 1, AcceleratorFamily: "H100", MinMemoryGb: 80,
-    MinVCPUs: 8, MinRAMGiB: 64, MinBootDiskGiB: 100, MinLocalNVMeGiB: 256,
-    PublicIP: "static", MaxHourlyPrice: "3.00",
+    MinVCPUs: 8, MinRAMGiB: 64, MinBootDiskGiB: 100,
+    PublicIP: "static", MaxHourlyPrice: "5.00",
 }
 result, err := client.Gpu.Offers.Search(ctx, selection)
 if err != nil { return err }
