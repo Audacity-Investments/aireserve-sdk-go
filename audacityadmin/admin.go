@@ -1043,7 +1043,7 @@ func (a *ComputeAdmin) QuoteGpuAllocation(ctx context.Context, input map[string]
 // Input fields:
 //   - clientId: Target organization id — platform admins only; omit otherwise
 //   - accelerator (required): GPU model, e.g. H200_141GB — see list_gpu_offers
-//   - nodes (required): Interconnected nodes, 2 to 8 (larger clusters are arranged through sales)
+//   - nodes (required): Interconnected nodes, 2 to 8
 //   - gpusPerNode: GPUs on every node, 1 to 8 (default 8)
 //   - region: Placement region for the whole cluster; omit for anywhere
 //   - name: Cluster name
