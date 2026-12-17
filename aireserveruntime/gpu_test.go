@@ -855,6 +855,42 @@ func sameQuery(a, b map[string]string) bool {
 	return true
 }
 
+func TestFixtureVMRelease(t *testing.T) {
+	// Earlier GETs for the same ID are pre-handover or running snapshots.
+	// Start replay at the release receipt so WaitAllocation must fetch the final bill.
+	rows := loadScenarios(t, "vm-lifecycle")
+	for len(rows) > 0 && rows[0].Request.Method != http.MethodDelete {
+		rows = rows[1:]
+	}
+	if len(rows) < 3 {
+		t.Fatal("missing VM release, completion or readback")
+	}
+	id := strings.TrimPrefix(rows[0].Request.Path, "/v1/gpu/machines/")
+	client, rs, _ := replayServer(t, rows)
+	ctx := context.Background()
+	op, err := client.Gpu.Machines.Terminate(ctx, id, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	final, err := op.WaitAllocation(ctx, &aireserveruntime.WaitOptions{Timeout: 2000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs.count() != 3 || rs.last().Path != rows[0].Request.Path || final.ID != id ||
+		final.Status != "terminated" || final.Phase != "released" || final.TerminatedAt == nil {
+		t.Fatalf("incomplete release: %+v", final)
+	}
+	var recorded struct {
+		Billing aireserveruntime.GpuAllocationBilling `json:"billing"`
+	}
+	if err := json.Unmarshal(rows[2].Response.Body, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	if final.Billing != recorded.Billing || final.Billing.BillingImpact == "" || final.Billing.MeteredUsd == "" {
+		t.Fatalf("missing or incorrect release charges: %+v", final.Billing)
+	}
+}
+
 func TestFixtureMarketplaceLifecycle(t *testing.T) {
 	client, rs, _ := replayServer(t, loadScenarios(t, "marketplace-lifecycle"))
 	ctx := context.Background()
