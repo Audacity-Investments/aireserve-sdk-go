@@ -272,6 +272,7 @@ func TestGpuExactAcceleratorMemoryFloor(t *testing.T) {
 		{"exact unknown", model, model, 0, nil, false},
 		{"exact floor", model, model, 0, 288, true},
 		{"stricter explicit minimum", model, model, 300, 288, false},
+		{"family without a measurement", "", nil, 0, nil, false},
 		{"family only", "", nil, 270, 270, true},
 		{"family returned exact below floor", "", model, 270, 270, false},
 		{"family returned exact floor", "", model, 270, 288, true},
@@ -299,6 +300,9 @@ func TestGpuSearchKeepsUnknownMemoryBesideAvailableOffers(t *testing.T) {
 		row["accelerator"], row["status"], row["expiresAt"] = s.Accelerator, status, vmAt
 		h := row["hardware"].(map[string]any)
 		h["family"], h["reportedMemoryGbPerGpu"] = "B300", memory
+		if memory == "omitted" {
+			delete(h, "reportedMemoryGbPerGpu")
+		}
 		row["reason"], row["next"] = "eligible", "Quote."
 		if status != "available" {
 			row["price"], row["reason"], row["next"] = nil, "unverified", "Check again."
@@ -312,6 +316,7 @@ func TestGpuSearchKeepsUnknownMemoryBesideAvailableOffers(t *testing.T) {
 	}{
 		{"unknown", nil, true},
 		{"unavailable", nil, true},
+		{"unknown", "omitted", false},
 		{"unknown", 270, false},
 		{"available", nil, false},
 	} {

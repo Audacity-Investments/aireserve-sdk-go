@@ -236,15 +236,20 @@ func validOptionalRate(raw json.RawMessage, pattern *regexp.Regexp) bool {
 	return json.Unmarshal(raw, &value) == nil && value != nil && pattern.MatchString(*value)
 }
 
-// UnmarshalJSON distinguishes a missing price from an explicitly unpriced match.
+// UnmarshalJSON distinguishes missing fields from explicitly unknown facts.
 func (m *GpuSearchMatch) UnmarshalJSON(data []byte) error {
 	type match GpuSearchMatch
 	var wire struct {
 		match
 		Price json.RawMessage `json:"price"`
 	}
+	// An explicit null clears the pointer. Omission leaves an invalid zero.
+	wire.Hardware.ReportedMemoryGbPerGpu = new(float64)
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
+	}
+	if reported := wire.Hardware.ReportedMemoryGbPerGpu; reported != nil && *reported <= 0 {
+		return fmt.Errorf("missing or invalid GPU memory report")
 	}
 	if len(wire.Price) == 0 {
 		return fmt.Errorf("missing GPU search price")
@@ -449,7 +454,7 @@ func (h *GpuHardware) matches(s *GpuSelection, accelerator *string, allowUnknown
 		}
 		memory = max(memory, gb)
 	}
-	memoryOK := memory == 0 || allowUnknownMemory
+	memoryOK := allowUnknownMemory
 	if reported := h.ReportedMemoryGbPerGpu; reported != nil {
 		memoryOK = *reported > 0 && *reported >= float64(memory)
 	}

@@ -82,7 +82,7 @@ func (rs *routeServer) last() seenRequest {
 func unknownClusterMatch() map[string]any {
 	return map[string]any{
 		"environment": "bare_metal", "deployment": "cluster", "purchasingModel": "on_demand",
-		"hardware":     map[string]any{"family": "B300", "nodes": 8, "gpusPerNode": 8, "totalGpus": 64},
+		"hardware":     map[string]any{"family": "B300", "reportedMemoryGbPerGpu": nil, "nodes": 8, "gpusPerNode": 8, "totalGpus": 64},
 		"network":      map[string]any{"interconnect": "infiniband", "scope": "single_fabric"},
 		"capabilities": map[string]any{"actions": []string{}}, "capacityBasis": "unknown",
 		"availableNodes": nil, "price": nil, "status": "unknown", "reason": "group_unverified", "next": "Check again.",
