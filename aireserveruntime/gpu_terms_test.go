@@ -237,6 +237,50 @@ func TestGpuExactAcceleratorMemoryFloor(t *testing.T) {
 	}
 }
 
+func TestGpuSearchKeepsUnknownMemoryBesideAvailableOffers(t *testing.T) {
+	s := vmSelection()
+	s.Accelerator, s.MinMemoryGb = "B300_288GB", 270
+	match := func(status string, memory any) map[string]any {
+		row := vmPlacement(s)
+		row["accelerator"], row["status"], row["expiresAt"] = s.Accelerator, status, vmAt
+		h := row["hardware"].(map[string]any)
+		h["family"], h["reportedMemoryGbPerGpu"] = "B300", memory
+		row["reason"], row["next"] = "eligible", "Quote."
+		if status != "available" {
+			row["price"], row["reason"], row["next"] = nil, "unverified", "Check again."
+		}
+		return row
+	}
+	for _, tc := range []struct {
+		status string
+		memory any
+		ok     bool
+	}{
+		{"unknown", nil, true},
+		{"unavailable", nil, true},
+		{"unknown", 270, false},
+		{"available", nil, false},
+	} {
+		t.Run(tc.status+"/"+fmt.Sprint(tc.memory), func(t *testing.T) {
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{
+					"coverage": "partial", "facets": searchFacets(), "excluded": []any{}, "alternatives": []any{},
+					"matches": []any{match(tc.status, tc.memory), match("available", 288)},
+				}),
+			})
+			got, err := client.Gpu.Offers.Search(context.Background(), &s)
+			if !tc.ok {
+				if err == nil || got != nil {
+					t.Fatal("accepted a contradictory memory report or unverified offer")
+				}
+			} else if err != nil || len(got.Matches) != 2 || got.Matches[0].Hardware.ReportedMemoryGbPerGpu != nil ||
+				got.Matches[0].Status != tc.status || got.Matches[1].Status != "available" {
+				t.Fatalf("lost a search result or invented a memory report: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestGpuPlacementChecksActualRegion(t *testing.T) {
 	for _, tc := range []struct {
 		requested string

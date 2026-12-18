@@ -95,7 +95,7 @@ func (a *GpuAllocationTerms) matchesProduct(resource gpuResource, handedOver boo
 	return a.Kind == product.kind && a.Deployment == product.deployment && a.Deployment == s.Deployment &&
 		a.Environment == s.Environment && (resource == resourceFleets || a.Environment != "container") &&
 		a.PurchasingModel == s.PurchasingModel && (s.PurchasingModel != "spot" || s.MaxHourlyPrice != "") &&
-		gpuRegionCovers(s.Region, deref(a.Region)) && a.Hardware.matches(s, a.Accelerator) && a.Network.matches(s) &&
+		gpuRegionCovers(s.Region, deref(a.Region)) && a.Hardware.matches(s, a.Accelerator, false) && a.Network.matches(s) &&
 		a.Storage.matches(s.Storage, handedOver) && a.Price.matches(s, a.Hardware.TotalGpus) &&
 		(s.OSProfile == "" || a.ImageProfile != nil && a.ImageProfile.ID == s.OSProfile) &&
 		a.Capabilities.supports(s) && a.CapacityBasis != "" && (a.AvailableNodes == nil || *a.AvailableNodes >= 0)

@@ -369,7 +369,7 @@ func (m *GpuSearchMatch) validFor(s *GpuSelection) bool {
 	return slices.Contains([]string{"available", "limited", "sold_out", "unknown", "stale", "unavailable", "unsupported"}, m.Status) &&
 		m.Reason != "" && m.Next != "" && m.CapacityBasis != "" && m.Capabilities.supports(s) &&
 		m.Environment == s.Environment && m.Deployment == s.Deployment && m.PurchasingModel == s.PurchasingModel &&
-		gpuRegionCovers(s.Region, deref(m.Region)) && m.Hardware.matches(s, m.Accelerator) &&
+		gpuRegionCovers(s.Region, deref(m.Region)) && m.Hardware.matches(s, m.Accelerator, m.Status != "available") &&
 		m.Network.matches(s) && m.Storage.matches(s.Storage, false) &&
 		(s.OSProfile == "" || m.ImageProfile != nil && m.ImageProfile.ID == s.OSProfile) &&
 		(m.AvailableNodes == nil || *m.AvailableNodes >= 0) &&
@@ -430,7 +430,7 @@ func (n *GpuNetwork) matches(s *GpuSelection) bool {
 		(network == s.Interconnect || s.Interconnect == "rdma" && (network == "infiniband" || network == "roce"))
 }
 
-func (h *GpuHardware) matches(s *GpuSelection, accelerator *string) bool {
+func (h *GpuHardware) matches(s *GpuSelection, accelerator *string, allowUnknownMemory bool) bool {
 	if (s.Accelerator != "" && deref(accelerator) != s.Accelerator) || !h.matchesFamily(accelerator, s.AcceleratorFamily) {
 		return false
 	}
@@ -449,10 +449,13 @@ func (h *GpuHardware) matches(s *GpuSelection, accelerator *string) bool {
 		}
 		memory = max(memory, gb)
 	}
+	memoryOK := memory == 0 || allowUnknownMemory
+	if reported := h.ReportedMemoryGbPerGpu; reported != nil {
+		memoryOK = *reported > 0 && *reported >= float64(memory)
+	}
 	meets := func(actual *int, minimum int) bool {
 		return actual == nil && minimum == 0 || actual != nil && *actual > 0 && *actual >= minimum
 	}
-	return meets(h.VCPUs, s.MinVCPUs) && meets(h.RAMGiB, s.MinRAMGiB) &&
-		meets(h.BootDiskGiB, s.MinBootDiskGiB) && meets(h.LocalNVMeGiB, s.MinLocalNVMeGiB) &&
-		(memory == 0 || h.ReportedMemoryGbPerGpu != nil && *h.ReportedMemoryGbPerGpu >= float64(memory))
+	return memoryOK && meets(h.VCPUs, s.MinVCPUs) && meets(h.RAMGiB, s.MinRAMGiB) &&
+		meets(h.BootDiskGiB, s.MinBootDiskGiB) && meets(h.LocalNVMeGiB, s.MinLocalNVMeGiB)
 }
