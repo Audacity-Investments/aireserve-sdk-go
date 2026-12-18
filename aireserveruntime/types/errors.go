@@ -16,6 +16,10 @@ type APIError struct {
 	// e.g. {"binding_cap": "team"} on budget-cap errors.  Nil when absent.
 	Details interface{}
 
+	// Failure is the typed diagnostic from a GPU refusal's error.details.
+	// Its retry advice does not change the client's transport retry policy.
+	Failure *OperationFailure
+
 	// Retryable is stamped when the error is classified (spec §4 table:
 	// Throttling/ModelTimeout/ServiceUnavailable/InternalServer are retryable;
 	// ServiceQuotaExceeded — including 429 + BUDGET_EXCEEDED — and all others
@@ -154,21 +158,32 @@ type PriceChangedError struct{ APIError }
 
 func (e *PriceChangedError) Unwrap() error { return &e.APIError }
 
-// OperationFailure is the gateway's structured reading of a failed GPU
-// operation: whose action it is and what to do next.
+// OperationFailure describes a GPU refusal, failed operation or affected node.
+// Older operations have only the first four fields. Alternatives are suggestions,
+// never automatic substitutions.
 type OperationFailure struct {
-	Code    string `json:"code"`
-	Actor   string `json:"actor"`
-	Message string `json:"message"`
-	Next    string `json:"next"`
+	Code              string         `json:"code"`
+	Actor             string         `json:"actor"`
+	Message           string         `json:"message"`
+	Next              string         `json:"next"`
+	Phase             string         `json:"phase,omitempty"`
+	Reason            string         `json:"reason,omitempty"`
+	Retryable         *bool          `json:"retryable,omitempty"`
+	RetryAfterSeconds *int           `json:"retryAfterSeconds,omitempty"`
+	Reference         string         `json:"reference,omitempty"`
+	BillingImpact     string         `json:"billingImpact,omitempty"`
+	MemberIDs         []string       `json:"memberIds,omitempty"`
+	Alternatives      []GpuSelection `json:"alternatives,omitempty"`
 }
 
 // OperationFailedError is returned by Wait when an accepted GPU mutation
 // reached failed or cancelled. Failure is nil when the gateway gave none.
 type OperationFailedError struct {
-	OperationID string
-	Message     string
-	Failure     *OperationFailure
+	OperationID  string
+	ResourceID   string
+	ResourceType string
+	Message      string
+	Failure      *OperationFailure
 }
 
 func (e *OperationFailedError) Error() string {
@@ -178,8 +193,10 @@ func (e *OperationFailedError) Error() string {
 // OperationTimeoutError is returned by Wait when the operation did not reach a
 // terminal status within the timeout.
 type OperationTimeoutError struct {
-	OperationID string
-	Timeout     string
+	OperationID  string
+	ResourceID   string
+	ResourceType string
+	Timeout      string
 }
 
 func (e *OperationTimeoutError) Error() string {

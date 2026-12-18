@@ -45,10 +45,13 @@ and purchase model, use `Gpu.Offers.Search` with a Compute-enabled API key:
 
 ```go
 client := aireserveruntime.New(aireserveruntime.Options{})
-result, err := client.Gpu.Offers.Search(ctx, &aireserveruntime.GpuSelection{
-    Environment: "bare_metal", Deployment: "cluster", PurchasingModel: "on_demand",
-    Nodes: 8, GpusPerNode: 8, AcceleratorFamily: "B300", Interconnect: "infiniband",
-})
+selection := &aireserveruntime.GpuSelection{
+    Environment: "vm", Deployment: "single", PurchasingModel: "on_demand",
+    Nodes: 1, GpusPerNode: 1, AcceleratorFamily: "H100", MinMemoryGb: 80,
+    MinVCPUs: 8, MinRAMGiB: 64, MinBootDiskGiB: 100,
+    PublicIP: "static", MaxHourlyPrice: "5.00",
+}
+result, err := client.Gpu.Offers.Search(ctx, selection)
 if err != nil { return err }
 for _, match := range result.Matches {
     fmt.Println(result.Coverage, match.Status, match.Reason, match.Next)
@@ -56,13 +59,120 @@ for _, match := range result.Matches {
 ```
 
 `Search` is read-only. A `nil` `match.Price` or `match.AvailableNodes` means
-the value is unknown. When `match.Reason` is `track_availability`, the service
-recommends setting up a separate watch. Search creates no watch or reservation.
+unknown. Partial coverage does not mean sold out. `Facets.MemoryGb` gives GPU
+memory sizes; `Facets.PublicIPs` and `Facets.MaintainTarget` are optional.
+The CPU, RAM, boot disk, local NVMe and `PublicIP` requirements apply per VM.
+Use positive sizes (zero omits the requirement) and `"static"` or `"dynamic"`.
+Choose the purchase model explicitly. Alternatives are never applied automatically.
 
-For GPU writes, keep the `IdempotencyKey` on the operation handle. If the
-response is lost or the receipt is incomplete, use `errors.As` to get the sent
-key from `*aireserveruntime.GpuMutationError`. Retry only the identical request
-with that key, even when the SDK generated it.
+## GPU machines, fleets and machine clusters
+
+`client.Gpu.MachineImages.List(ctx)` returns versioned OS profiles. Choose a
+profile's `ID` for `selection.OSProfile`, then quote the selection above:
+
+```go
+quote, err := client.Gpu.Machines.Quote(ctx, selection)
+if err != nil { return err }
+fmt.Println(quote.Hardware, quote.Network, quote.ImageProfile, quote.Capabilities)
+fmt.Println(quote.Price.TotalRunningUsdPerHour, quote.Price.MinimumBillingSeconds,
+    quote.Price.AfterTerminateUsdPerHour, quote.ExpiresAt)
+```
+
+Review the full price, including storage, before launching. A quote is free
+and holds no capacity. **Launch starts a paid order.** Use the reviewed quote
+ID, a registered SSH key ID and a unique, persisted idempotency key for this
+intent. Set `MinimumBillingAcknowledged` only after accepting a quoted minimum.
+
+```go
+op, err := client.Gpu.Machines.Launch(ctx, &aireserveruntime.LaunchAllocationInput{
+    QuoteID: quote.QuoteID, Name: "trainer", SSHKeyIDs: []string{registeredKeyID},
+    IdempotencyKey: launchKey, MinimumBillingAcknowledged: acceptedMinimum,
+})
+if err != nil { return err }
+// Save op.ID and op.ResourceID before waiting.
+machine, err := op.WaitAllocation(ctx, nil)
+if err != nil { return err }
+fmt.Println(machine.Status, machine.Progress, machine.Health, machine.Billing)
+access, err := client.Gpu.Machines.Connections(ctx, machine.ID)
+if err != nil { return err }
+if access.Available && access.Primary != nil && access.Primary.SSH != nil {
+    fmt.Println(access.Primary.SSH.Command)
+}
+```
+
+| Collection | `Deployment` | Selection |
+|---|---|---|
+| `Gpu.Machines` | `single` | One node |
+| `Gpu.Fleets` | `fleet` | Two or more independent workers, optional `MinReadyNodes` |
+| `Gpu.MachineClusters` | `cluster` | Two or more connected nodes, set `Interconnect` such as `"private_network"` |
+
+For spot, choose `Environment: "vm"` and `PurchasingModel: "spot"` on a single
+machine or fleet. Set a positive decimal `MaxHourlyPrice` for the **whole order**,
+not per GPU. After reviewing interruption risk, pass `InterruptionAcknowledged: true`
+at launch. Only spot VM fleets can set `MaintainTarget` to true for automatic
+replacement. The SDK never switches markets, raises a cap or adds an acknowledgement.
+
+Check `quote.Capabilities` before supplying a write-only `StartupScript` or
+`Labels`. Labels may contain up to eight non-sensitive pairs. Each key and value
+must start with a lowercase letter, use only lowercase letters, digits, `-` or
+`_`, and fit in 40 characters. Avoid the prefixes `air-`, `air_`, `aireserve`,
+`sk-`, `sk_` and the names `constructor` and `prototype`. Never send a private key.
+
+All three collections support `List(ctx)` (all pages), `Get(ctx, id)`,
+`Connections(ctx, id)` and `Inventory(ctx, id, format)` (`json`, `hosts`,
+`ssh-config` or `ansible`). Refresh access after a restart or replacement.
+If access is unavailable, check `Reason` and `Next`. Read lifecycle events with
+`page, err := client.Gpu.Machines.Events(ctx, id, cursor)` starting with `""`.
+After each successful read:
+
+1. Using the cursor you sent, set `caughtUp := page.NextCursor == nil || *page.NextCursor == cursor`.
+   Only an empty page can echo that cursor.
+2. Process `page.Data`, then set `cursor = page.ResumeCursor(cursor)` and save it.
+   Even a final page with `NextCursor == nil` can contain new events.
+3. If `caughtUp`, stop or pause before polling again. Always resume from the saved cursor.
+
+Use `Machines.Action` or `Fleets.NodeAction` / `MachineClusters.NodeAction`
+with a `GpuNodeActionInput` from the member's `NextActions` and `Generation`.
+For a fleet without persistent storage, `Fleets.QuoteResize(ctx, id, selection)`
+prices the **new total**; use its `QuoteID` and the fleet's current generation
+in `Fleets.Resize(ctx, id, &aireserveruntime.ResizeFleetInput{...})`.
+Rebuilding, replacing or removing workers requires `DataLossAcknowledged`.
+For containers, continue using `Gpu.Instances` and `Gpu.Clusters`.
+
+**Release the allocation when finished.** Powering off is not termination.
+Check the final status and billing impact; retained volumes can still incur charges.
+
+```go
+release, err := client.Gpu.Machines.Terminate(ctx, machine.ID, &releaseKey)
+if err != nil { return err }
+final, err := release.WaitAllocation(ctx, nil)
+if err != nil { return err }
+fmt.Println(final.Status, final.TerminatedAt, final.Billing.BillingImpact)
+```
+
+### GPU retries and failures
+
+GETs use the client's retry policy. The SDK never follows a redirect or
+initiates a retry for a GPU mutation. Go's HTTP transport can still resend
+a keyed request on a reused connection if it closes before a response.
+The resend carries the same `Idempotency-Key`.
+Save `op.IdempotencyKey`. For a redirect, lost response or incomplete receipt,
+use `errors.As` to get the sent key from `*aireserveruntime.GpuMutationError`.
+Check the configured base URL before replaying. Retry only the identical request
+with that key, even after quote expiry. `WaitAllocation` uses one deadline for
+polls, retries and readback (one hour by default; `WaitOptions` uses milliseconds).
+
+`Gpu.Operations.Get` returns an operation record with `Failure` when available.
+The same details are on `*types.OperationFailedError` from a wait and on
+`*types.APIError` for an immediate GPU refusal. Check `Failure.Phase`, `Reason`,
+`MemberIDs`, `Next`, `BillingImpact`, `Reference`, `Retryable`, `RetryAfterSeconds`
+and `Alternatives`. Older operations can omit retry advice.
+
+A timeout ends the wait, not the operation. With the original handle, call
+`op.WaitAllocation(freshCtx, opts)` again to get the allocation and final
+billing state. With only the operation ID, use
+`client.Gpu.Operations.Wait(freshCtx, operationID, opts)` and then fetch
+the resource separately, for example `client.Gpu.Machines.Get(freshCtx, record.ResourceID)`.
 
 ---
 
