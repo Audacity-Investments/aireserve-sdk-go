@@ -262,3 +262,29 @@ func TestGpuBadDiagnosticsCannotHideATerminalFailure(t *testing.T) {
 		t.Fatalf("lost cancellation: %v", err)
 	}
 }
+
+func TestGpuOperationPreservesDiagnosticsWithoutCode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		details map[string]any
+		want    *types.OperationFailure
+		message string
+	}{
+		{"message", map[string]any{"message": "Quota exhausted."}, &types.OperationFailure{Message: "Quota exhausted."}, "Quota exhausted."},
+		{"reference", map[string]any{"code": 5, "reference": "ref-1"}, &types.OperationFailure{Reference: "ref-1"}, "GPU operation failed"},
+		{"next", map[string]any{"next": "Choose fewer nodes."}, &types.OperationFailure{Next: "Choose fewer nodes."}, "GPU operation failed"},
+		{"reason", map[string]any{"reason": "no_stock"}, &types.OperationFailure{Reason: "no_stock"}, "GPU operation failed"},
+		{"empty", map[string]any{}, nil, "GPU operation failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"GET /v1/gpu/operations/op": gpuJSON(200, map[string]any{"status": "failed", "failure": tc.details}),
+			})
+			_, err := client.Gpu.Operations.Wait(context.Background(), "op", nil)
+			var failed *types.OperationFailedError
+			if !errors.As(err, &failed) || failed.Message != tc.message || !reflect.DeepEqual(failed.Failure, tc.want) {
+				t.Fatalf("unexpected terminal failure: %#v", err)
+			}
+		})
+	}
+}

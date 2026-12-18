@@ -512,7 +512,7 @@ func (s *GpuOperationsService) Get(ctx context.Context, operationID string) (*Gp
 		(out.OperationID != "" && !sameGpuID(out.OperationID, operationID)) {
 		return nil, &types.SdkError{Message: "invalid or mismatched GPU operation"}
 	}
-	if out.Failure != nil && out.Failure.Code == "" {
+	if f := out.Failure; f != nil && f.Code == "" && f.Message == "" && f.Reason == "" && !f.hasDetails() {
 		out.Failure = nil
 	}
 	return out, nil
