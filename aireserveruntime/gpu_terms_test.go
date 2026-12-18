@@ -69,6 +69,7 @@ func TestGpuVolumeTermsAcrossSearchQuoteAndReadback(t *testing.T) {
 	const volume = "04d28fb1-81b2-4851-9d91-11fa82a99720"
 	grow := true
 	minimum := aireserveruntime.GpuSelectionStorage{Class: "disk", MinGiB: 100, Growable: &grow}
+	fixed := aireserveruntime.GpuSelectionStorage{Class: "disk", MinGiB: 100}
 	exact := aireserveruntime.GpuSelectionStorage{Class: "disk", SizeGiB: 128}
 	existing := aireserveruntime.GpuSelectionStorage{Class: "disk", VolumeID: strings.ToUpper(volume)}
 	shared := aireserveruntime.GpuSelectionStorage{Class: "shared", MinGiB: 100}
@@ -80,9 +81,11 @@ func TestGpuVolumeTermsAcrossSearchQuoteAndReadback(t *testing.T) {
 		offerOK, readOK bool
 	}{
 		{"rounded minimum", minimum, nil, "2.35", true, true},
-		{"new ID on minimum", minimum, map[string]any{"volumeId": volume}, "2.35", false, true},
-		{"new ID on exact", exact, map[string]any{"volumeId": volume, "requestedGiB": 128}, "2.35", false, true},
-		{"new storage counts towards cap", minimum, map[string]any{"volumeId": volume}, "2.349999", false, false},
+		{"new ID on minimum", fixed, map[string]any{"volumeId": volume, "growable": false}, "2.35", false, true},
+		{"new ID on exact", exact, map[string]any{"volumeId": volume, "growable": false, "requestedGiB": 128}, "2.35", false, true},
+		{"new ID on growable volume", minimum, map[string]any{"volumeId": volume}, "2.35", false, false},
+		{"invalid new ID", fixed, map[string]any{"volumeId": "opaque", "growable": false}, "2.35", false, false},
+		{"new storage counts towards cap", fixed, map[string]any{"volumeId": volume, "growable": false}, "2.349999", false, false},
 		{"original volume excluded", existing, map[string]any{"volumeId": volume}, "2.10", true, true},
 		{"original volume over cap", existing, map[string]any{"volumeId": volume}, "2.099999", false, false},
 		{"original volume missing", existing, nil, "2.35", false, false},
@@ -173,19 +176,23 @@ func TestGpuPerCardRateFloorsComputeMicrosAcrossAllNodes(t *testing.T) {
 func TestGpuVolumeHandoverPersistsThroughRelease(t *testing.T) {
 	s := vmSelection()
 	s.Storage = &aireserveruntime.GpuSelectionStorage{Class: "disk", MinGiB: 100}
-	for _, status := range []string{"provisioning", "running", "terminated"} {
+	for _, status := range []string{"provisioning", "verifying", "running", "terminated"} {
 		t.Run(status, func(t *testing.T) {
 			row := vmAllocation(s, "machine", status)
 			maps.Copy(row, vmDiskPlacement(s))
 			row["storage"].(map[string]any)["volumeId"] = vmKey
+			row["storage"].(map[string]any)["growable"] = false
 			if status == "provisioning" {
 				row["readyAt"] = nil
+			}
+			if status == "verifying" {
+				row["acceptance"] = nil
 			}
 			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
 				"GET /v1/gpu/machines/" + vmID: gpuJSON(200, row),
 			})
 			got, err := client.Gpu.Machines.Get(context.Background(), vmID)
-			if status == "provisioning" {
+			if status == "provisioning" || status == "verifying" {
 				if got != nil || err == nil {
 					t.Fatal("accepted an assigned volume before handover")
 				}

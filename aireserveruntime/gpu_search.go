@@ -399,7 +399,7 @@ func (a *GpuAllocationStorage) matches(disk *GpuSelectionStorage, handedOver boo
 	}
 	// New storage is identified by size until delivery. Handover may add
 	// an ID, but never replaces the original size or growth requirements.
-	if a.VolumeID != "" && (!handedOver || !validGpuID(a.VolumeID)) {
+	if a.VolumeID != "" && (!handedOver || !gpuUUID.MatchString(a.VolumeID)) {
 		return false
 	}
 	if disk.SizeGiB != 0 {

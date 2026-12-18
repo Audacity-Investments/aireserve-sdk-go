@@ -85,9 +85,12 @@ func (b *GpuAllocationBilling) UnmarshalJSON(data []byte) error {
 }
 
 func (a *GpuAllocation) validFor(resource gpuResource) bool {
-	// ReadyAt records first handover and remains set after release.
-	handedOver := strings.TrimSpace(deref(a.ReadyAt)) != ""
-	if validateGpuSelection(&a.Selection) != nil || !a.matchesProduct(resource, handedOver) ||
+	// Only a new fixed VM disk or shared cluster volume gains an ID at
+	// handover. Readiness and acceptance remain on the row after release.
+	allowAssignedID := a.Environment == "vm" && a.Acceptance != nil && strings.TrimSpace(deref(a.ReadyAt)) != "" &&
+		a.Storage != nil && !a.Storage.Growable && (a.Kind == "machine" && a.Storage.Class == "disk" ||
+		a.Kind == "machine_cluster" && a.Storage.Class == "shared")
+	if validateGpuSelection(&a.Selection) != nil || !a.matchesProduct(resource, allowAssignedID) ||
 		a.Status == "" || a.Generation < 1 || a.Phase == "" || a.Nodes == nil || a.NextActions == nil ||
 		a.Progress.TargetNodes < 1 || a.Billing.BilledSeconds < 0 || !gpuSearchUSD.MatchString(a.Billing.MeteredUsd) {
 		return false
