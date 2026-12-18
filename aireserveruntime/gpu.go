@@ -43,7 +43,9 @@ type GpuService struct {
 }
 
 func newGpuService(c *Client) *GpuService {
-	t := &gpuTransport{client: c}
+	// Share the transport and timeouts without changing the caller's redirect policy for reads.
+	t := &gpuTransport{client: c, writes: *c.httpClient}
+	t.writes.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &GpuService{
 		Offers:          &GpuOffersService{t},
 		MachineImages:   &GpuMachineImagesService{t},
@@ -63,11 +65,14 @@ func newGpuService(c *Client) *GpuService {
 
 // ---------------------------------------------------------------------------
 // Transport: any method, optional body, optional Idempotency-Key. Reads
-// (GET) ride the client's retry policy; mutations are sent exactly once (a
-// replay with the same key is the caller's decision, spec §10).
+// (GET) ride the client's retry policy; mutations make one Do call without
+// following redirects. Explicit replay uses the original key (spec §10).
 // ---------------------------------------------------------------------------
 
-type gpuTransport struct{ client *Client }
+type gpuTransport struct {
+	client *Client
+	writes http.Client
+}
 
 type acceptedOperation struct {
 	OperationID    string          `json:"operationId"`
@@ -128,14 +133,19 @@ func (t *gpuTransport) do(ctx context.Context, method, path string, body interfa
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
+		client := t.client.httpClient
 		if idempotencyKey != "" {
 			req.Header.Set("Idempotency-Key", idempotencyKey)
+			client = &t.writes
 		}
-		resp, err := t.client.httpClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			return &types.SdkError{Message: "HTTP request failed", Err: err, Retryable: true}
 		}
 		defer resp.Body.Close()
+		if idempotencyKey != "" && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return &types.SdkError{Message: fmt.Sprintf("GPU mutation redirect refused (HTTP %d)", resp.StatusCode)}
+		}
 		respBody, readErr := io.ReadAll(resp.Body)
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
 			return parseGpuError(respBody, resp.StatusCode, resp.Header)

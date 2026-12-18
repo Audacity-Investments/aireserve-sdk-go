@@ -149,12 +149,13 @@ fmt.Println(final.Status, final.TerminatedAt, final.Billing.BillingImpact)
 
 ### GPU retries and failures
 
-GETs use the client's retry policy. The SDK does not retry mutations, but
-Go's HTTP transport can resend a keyed request on a reused connection if
-it closes before a response. The resend carries the same `Idempotency-Key`.
-Save `op.IdempotencyKey`. If the response is lost or the receipt is
-incomplete, use `errors.As` to get the sent
-key from `*aireserveruntime.GpuMutationError`. Retry only the identical request
+GETs use the client's retry policy. The SDK never follows a redirect or
+initiates a retry for a GPU mutation. Go's HTTP transport can still resend
+a keyed request on a reused connection if it closes before a response.
+The resend carries the same `Idempotency-Key`.
+Save `op.IdempotencyKey`. For a redirect, lost response or incomplete receipt,
+use `errors.As` to get the sent key from `*aireserveruntime.GpuMutationError`.
+Check the configured base URL before replaying. Retry only the identical request
 with that key, even after quote expiry. `WaitAllocation` uses one deadline for
 polls, retries and readback (one hour by default; `WaitOptions` uses milliseconds).
 

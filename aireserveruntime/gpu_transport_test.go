@@ -73,6 +73,44 @@ func TestGpuAllocationWriteOnlyReplaysByCallerIntent(t *testing.T) {
 	}
 }
 
+func TestGpuWritesRefuseRedirectsWithoutChangingReads(t *testing.T) {
+	for _, status := range []int{301, 302, 303, 307, 308} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var paths, keys []string
+			client := gpuTransportClient(NoTimeout, func(r *http.Request) (*http.Response, error) {
+				paths = append(paths, r.Method+" "+r.URL.Path)
+				if r.URL.Path == "/redirect" {
+					return gpuResponse(`{"id":"op","status":"succeeded"}`), nil
+				}
+				keys = append(keys, r.Header.Get("Idempotency-Key"))
+				resp := gpuResponse("redirect body")
+				resp.StatusCode = status
+				resp.Header = http.Header{"Location": []string{"/redirect"}}
+				return resp, nil
+			})
+			ctx := context.Background()
+			check := func(method string, err error) {
+				t.Helper()
+				var mutation *GpuMutationError
+				if len(paths) != 1 || !strings.HasPrefix(paths[0], method+" ") || len(keys) != 1 ||
+					keys[0] == "" || !errors.As(err, &mutation) || mutation.IdempotencyKey != keys[0] {
+					t.Fatalf("expected a single keyed %s and a recoverable error, got %v, %v", method, paths, err)
+				}
+				paths, keys = nil, nil
+			}
+			_, err := client.Gpu.Machines.Terminate(ctx, "m", nil)
+			check("DELETE", err)
+			_, err = client.Gpu.Machines.Launch(ctx, &LaunchAllocationInput{QuoteID: "q"})
+			check("POST", err)
+			_, err = client.Gpu.Fleets.Resize(ctx, "f", &ResizeFleetInput{QuoteID: "q", ExpectedGeneration: 1})
+			check("PATCH", err)
+			if _, err := client.Gpu.Operations.Get(ctx, "op"); err != nil || len(paths) != 2 || paths[1] != "GET /redirect" {
+				t.Fatalf("read redirect changed: %v, %v", paths, err)
+			}
+		})
+	}
+}
+
 func TestGpuMalformedAllocationReceiptPreservesIntent(t *testing.T) {
 	for _, body := range []string{
 		`{"operationId":"op","resourceId":"m","resourceType":"machine","status":"accepted"}`,
