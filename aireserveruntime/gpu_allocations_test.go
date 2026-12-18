@@ -258,24 +258,41 @@ func TestGpuNodeActionsAndFleetResize(t *testing.T) {
 	ctx := context.Background()
 	gpu := client.Gpu
 	keys := make(map[string]bool)
-	for _, action := range []string{"start", "stop", "reboot", "power_off", "power_on", "replace", "rebuild"} {
-		destructive := action == "replace" || action == "rebuild"
-		op, err := gpu.Machines.Action(ctx, vmID, &aireserveruntime.GpuNodeActionInput{
-			Action: action, ExpectedGeneration: 3, DataLossAcknowledged: destructive,
-		})
-		req := rs.last()
-		if err != nil || req.Body["action"] != action || req.Body["expectedGeneration"] != float64(3) ||
-			(req.Body["dataLossAcknowledged"] == true) != destructive || op.IdempotencyKey == "" || keys[op.IdempotencyKey] {
-			t.Fatalf("action %s: %+v, %v", action, req, err)
+	for kind, run := range map[string]func(*aireserveruntime.GpuNodeActionInput) (*aireserveruntime.GpuOperation, error){
+		"machine": func(in *aireserveruntime.GpuNodeActionInput) (*aireserveruntime.GpuOperation, error) {
+			return gpu.Machines.Action(ctx, vmID, in)
+		},
+		"fleet": func(in *aireserveruntime.GpuNodeActionInput) (*aireserveruntime.GpuOperation, error) {
+			return gpu.Fleets.NodeAction(ctx, vmID, "node-0", in)
+		},
+		"machine_cluster": func(in *aireserveruntime.GpuNodeActionInput) (*aireserveruntime.GpuOperation, error) {
+			return gpu.MachineClusters.NodeAction(ctx, vmID, "node-1", in)
+		},
+	} {
+		for _, action := range []string{"start", "stop", "reboot", "power_off", "power_on", "replace", "rebuild"} {
+			t.Run(kind+"/"+action, func(t *testing.T) {
+				input := &aireserveruntime.GpuNodeActionInput{Action: action, ExpectedGeneration: 3}
+				want := map[string]any{"action": action, "expectedGeneration": float64(3)}
+				if action == "replace" || action == "rebuild" {
+					input.DataLossAcknowledged, want["dataLossAcknowledged"] = true, true
+				}
+				if action == "reboot" {
+					input.IdempotencyKey = "reboot:" + kind
+				}
+				op, err := run(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := rs.last()
+				key := req.Headers.Get("Idempotency-Key")
+				if key == "" || keys[key] || key != op.IdempotencyKey ||
+					(input.IdempotencyKey != "" && key != input.IdempotencyKey) ||
+					op.ResourceType != kind || !reflect.DeepEqual(req.Body, want) {
+					t.Fatalf("action receipt %+v does not match request %+v", op, req)
+				}
+				keys[key] = true
+			})
 		}
-		keys[op.IdempotencyKey] = true
-	}
-	action := &aireserveruntime.GpuNodeActionInput{Action: "reboot", ExpectedGeneration: 2}
-	if _, err := gpu.Fleets.NodeAction(ctx, vmID, "node-0", action); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gpu.MachineClusters.NodeAction(ctx, vmID, "node-1", action); err != nil || len(rs.last().Body) != 2 {
-		t.Fatalf("cluster member action: %+v, %v", rs.last(), err)
 	}
 	q, err := gpu.Fleets.QuoteResize(ctx, " "+strings.ToUpper(vmID)+" ", &s)
 	if err != nil || q.ResizeFleetID != vmID || q.AvailableNodes == nil || *q.AvailableNodes != 1 ||
@@ -286,7 +303,7 @@ func TestGpuNodeActionsAndFleetResize(t *testing.T) {
 		QuoteID: q.QuoteID, ExpectedGeneration: 2, DataLossAcknowledged: true, IdempotencyKey: "resize:once",
 	})
 	req := rs.last()
-	if err != nil || op.ResourceID != vmID || req.Headers.Get("Idempotency-Key") != "resize:once" ||
+	if err != nil || op.ResourceID != vmID || op.IdempotencyKey != "resize:once" || req.Headers.Get("Idempotency-Key") != op.IdempotencyKey ||
 		!reflect.DeepEqual(req.Body, map[string]any{"quoteId": "signed.quote", "expectedGeneration": float64(2), "dataLossAcknowledged": true}) {
 		t.Fatalf("resize request: %+v, %v", req, err)
 	}
