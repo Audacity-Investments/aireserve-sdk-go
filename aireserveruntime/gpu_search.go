@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Audacity-Investments/aireserve-sdk-go/aireserveruntime/types"
 )
@@ -333,13 +334,39 @@ func (p *GpuAllocationPrice) withinLimit(s *GpuSelection) bool {
 	return total <= limit && (p.MaxHourlyPrice == "" || gpuMicros(p.MaxHourlyPrice) <= limit)
 }
 
-// Only alternatives may change the requested shape. RDMA is a family of
-// fabrics, so a specific InfiniBand or RoCE match can satisfy that request.
+func gpuRegionCovers(requested, actual string) bool {
+	return requested == "" || requested == actual ||
+		requested == "north_america" && (actual == "united_states" || actual == "canada") ||
+		requested == "asia_pacific" && actual == "oceania"
+}
+
+// Only new offers and quotes need stock evidence. For a scoped resize the
+// gateway knows the current fleet size and checks just the delta, possibly zero.
+func hasGpuStock(nodes int, basis string, count *int, observedAt, expiresAt string, resize bool) bool {
+	if !slices.Contains([]string{"exact_group", "pool_count", "single_node"}, basis) ||
+		(nodes > 1 && (basis == "single_node" || count == nil)) {
+		return false
+	}
+	// The gateway assesses freshness. Do not compare its times to the client clock.
+	if _, err := time.Parse(time.RFC3339Nano, observedAt); err != nil {
+		return false
+	}
+	if _, err := time.Parse(time.RFC3339Nano, expiresAt); err != nil {
+		return false
+	}
+	return count == nil || *count >= nodes || resize && *count >= 0
+}
+
+// Only alternatives may change the requested shape.
 func (m *GpuSearchMatch) validFor(s *GpuSelection) bool {
+	if m.Status == "available" && !hasGpuStock(s.Nodes, m.CapacityBasis, m.AvailableNodes, deref(m.ObservedAt), deref(m.ExpiresAt), false) {
+		return false
+	}
 	return slices.Contains([]string{"available", "limited", "sold_out", "unknown", "stale", "unavailable", "unsupported"}, m.Status) &&
 		m.Reason != "" && m.Next != "" && m.CapacityBasis != "" && m.Capabilities.supports(s) &&
 		m.Environment == s.Environment && m.Deployment == s.Deployment && m.PurchasingModel == s.PurchasingModel &&
-		m.Hardware.matches(s, m.Accelerator, m.Status == "available") && m.Network.matches(s) && m.Storage.matches(s.Storage, false) &&
+		gpuRegionCovers(s.Region, deref(m.Region)) && m.Hardware.matches(s, m.Accelerator) &&
+		m.Network.matches(s) && m.Storage.matches(s.Storage, false) &&
 		(s.OSProfile == "" || m.ImageProfile != nil && m.ImageProfile.ID == s.OSProfile) &&
 		(m.AvailableNodes == nil || *m.AvailableNodes >= 0) &&
 		(m.Price == nil && m.Status != "available" || m.Price.withinLimit(s))
@@ -383,21 +410,22 @@ func (c *GpuAllocationCapabilities) supports(s *GpuSelection) bool {
 
 func (n *GpuNetwork) matches(s *GpuSelection) bool {
 	if (n.PublicIP != "" && n.PublicIP != "static" && n.PublicIP != "dynamic") ||
-		(s.PublicIP != "" && n.PublicIP != s.PublicIP) || (n.Egress != "" && n.Egress != "internet") ||
-		(n.PeerAccess != "" && n.PeerAccess != "cluster" && n.PeerAccess != "isolated") {
+		(s.PublicIP != "" && n.PublicIP != s.PublicIP) || (n.Egress != "" && n.Egress != "internet") {
 		return false
 	}
 	network := deref(n.Interconnect)
-	scope := "single_fabric"
+	scope, peerAccess := "single_fabric", "cluster"
 	if s.Interconnect == "" {
-		scope = "independent"
+		scope, peerAccess = "independent", "isolated"
 	} else if s.Interconnect == "private_network" {
 		scope = "private"
 	}
-	return n.Scope == scope && (network == s.Interconnect || s.Interconnect == "rdma" && (network == "infiniband" || network == "roce"))
+	// RDMA is a family of fabrics. Either specific transport can satisfy it.
+	return n.Scope == scope && (n.PeerAccess == "" || n.PeerAccess == peerAccess) &&
+		(network == s.Interconnect || s.Interconnect == "rdma" && (network == "infiniband" || network == "roce"))
 }
 
-func (h *GpuHardware) matches(s *GpuSelection, accelerator *string, available bool) bool {
+func (h *GpuHardware) matches(s *GpuSelection, accelerator *string) bool {
 	if (s.Accelerator != "" && deref(accelerator) != s.Accelerator) || !h.matchesFamily(accelerator, s.AcceleratorFamily) {
 		return false
 	}
@@ -406,17 +434,15 @@ func (h *GpuHardware) matches(s *GpuSelection, accelerator *string, available bo
 		h.TotalGpus <= 0 || h.TotalGpus%h.Nodes != 0 || h.TotalGpus/h.Nodes != h.GpusPerNode {
 		return false
 	}
-	// An exact public ID such as B300_288GB promises a per-GPU floor.
-	// A family prefix makes no such promise, and discovery may lack stock.
+	// A returned exact ID promises its memory floor even on a family search.
+	// A family-only result has only the caller's explicit memory requirement.
 	memory := s.MinMemoryGb
-	if available && s.Accelerator != "" {
-		if match := gpuModelMemory.FindStringSubmatch(s.Accelerator); match != nil {
-			gb, err := strconv.Atoi(match[1])
-			if err != nil {
-				return false
-			}
-			memory = max(memory, gb)
+	if match := gpuModelMemory.FindStringSubmatch(deref(accelerator)); match != nil {
+		gb, err := strconv.Atoi(match[1])
+		if err != nil {
+			return false
 		}
+		memory = max(memory, gb)
 	}
 	meets := func(actual *int, minimum int) bool {
 		return actual == nil && minimum == 0 || actual != nil && *actual > 0 && *actual >= minimum

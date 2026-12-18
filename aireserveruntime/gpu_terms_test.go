@@ -3,6 +3,7 @@ package aireserveruntime_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"strings"
@@ -13,22 +14,26 @@ import (
 )
 
 // Run the same placement through discovery, signed quote and both resource
-// reads. Only a new volume ID may appear between quote and handover.
+// reads. Existing allocations don't need fresh stock and may have a new disk ID.
 func checkMachineTerms(t *testing.T, s aireserveruntime.GpuSelection, placement map[string]any, offerOK, readOK bool) {
 	t.Helper()
-	match := maps.Clone(placement)
-	match["status"], match["reason"], match["next"], match["expiresAt"] = "available", "eligible", "Quote.", vmAt
-	quote := vmQuote(s, "machine")
+	product := map[string]struct{ kind, collection string }{
+		"single": {"machine", "machines"}, "fleet": {"fleet", "fleets"}, "cluster": {"machine_cluster", "machine-clusters"},
+	}[s.Deployment]
+	path := "/v1/gpu/" + product.collection
+	match := map[string]any{"status": "available", "reason": "eligible", "next": "Quote.", "expiresAt": vmAt}
+	maps.Copy(match, placement)
+	quote := vmQuote(s, product.kind)
 	maps.Copy(quote, placement)
-	row := vmAllocation(s, "machine", "running")
+	row := vmAllocation(s, product.kind, "running")
 	maps.Copy(row, placement)
 	client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
 		"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{
 			"coverage": "complete", "facets": searchFacets(), "matches": []any{match}, "excluded": []any{}, "alternatives": []any{},
 		}),
-		"POST /v1/gpu/machines/quote":  gpuJSON(200, quote),
-		"GET /v1/gpu/machines/" + vmID: gpuJSON(200, row),
-		"GET /v1/gpu/machines":         gpuJSON(200, map[string]any{"data": []any{row}}),
+		"POST " + path + "/quote":  gpuJSON(200, quote),
+		"GET " + path + "/" + vmID: gpuJSON(200, row),
+		"GET " + path:              gpuJSON(200, map[string]any{"data": []any{row}}),
 	})
 	check := func(method string, ok, got bool, err error) {
 		t.Helper()
@@ -38,13 +43,14 @@ func checkMachineTerms(t *testing.T, s aireserveruntime.GpuSelection, placement 
 		}
 	}
 	ctx := context.Background()
+	api := allocationCollection(client.Gpu, product.collection)
 	search, err := client.Gpu.Offers.Search(ctx, &s)
 	check("Search", offerOK, search != nil, err)
-	q, err := client.Gpu.Machines.Quote(ctx, &s)
+	q, err := api.Quote(ctx, &s)
 	check("Quote", offerOK, q != nil, err)
-	m, err := client.Gpu.Machines.Get(ctx, vmID)
+	m, err := api.Get(ctx, vmID)
 	check("Get", readOK, m != nil, err)
-	rows, err := client.Gpu.Machines.List(ctx)
+	rows, err := api.List(ctx)
 	check("List", readOK, rows != nil, err)
 }
 
@@ -148,17 +154,21 @@ func TestGpuVolumeHandoverPersistsThroughRelease(t *testing.T) {
 }
 
 func TestGpuExactAcceleratorMemoryFloor(t *testing.T) {
+	const model = "B300_288GB"
 	for _, tc := range []struct {
 		name, exact string
+		returned    any
 		minimum     int
 		reported    any
 		ok          bool
 	}{
-		{"exact below floor", "B300_288GB", 0, 270, false},
-		{"exact unknown", "B300_288GB", 0, nil, false},
-		{"exact floor", "B300_288GB", 0, 288, true},
-		{"stricter explicit minimum", "B300_288GB", 300, 288, false},
-		{"family only", "", 270, 270, true},
+		{"exact below floor", model, model, 0, 270, false},
+		{"exact unknown", model, model, 0, nil, false},
+		{"exact floor", model, model, 0, 288, true},
+		{"stricter explicit minimum", model, model, 300, 288, false},
+		{"family only", "", nil, 270, 270, true},
+		{"family returned exact below floor", "", model, 270, 270, false},
+		{"family returned exact floor", "", model, 270, 288, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := vmSelection()
@@ -167,14 +177,106 @@ func TestGpuExactAcceleratorMemoryFloor(t *testing.T) {
 				s.AcceleratorFamily = "B300"
 			}
 			row := vmPlacement(s)
-			row["accelerator"] = nil
-			if tc.exact != "" {
-				row["accelerator"] = tc.exact
-			}
+			row["accelerator"] = tc.returned
 			h := row["hardware"].(map[string]any)
 			h["family"], h["reportedMemoryGbPerGpu"] = "B300", tc.reported
 			checkMachineTerms(t, s, row, tc.ok, tc.ok)
 		})
+	}
+}
+
+func TestGpuPlacementChecksActualRegion(t *testing.T) {
+	for _, tc := range []struct {
+		requested string
+		actual    any
+		ok        bool
+	}{
+		{"", nil, true}, {"europe", "europe", true},
+		{"north_america", "united_states", true}, {"north_america", "canada", true},
+		{"asia_pacific", "oceania", true}, {"oceania", "asia_pacific", false},
+		{"canada", "north_america", false}, {"canada", nil, false}, {"europe", "canada", false},
+	} {
+		t.Run(tc.requested+"/"+fmt.Sprint(tc.actual), func(t *testing.T) {
+			s := vmSelection()
+			s.Region = tc.requested
+			row := vmPlacement(s)
+			row["region"] = tc.actual
+			checkMachineTerms(t, s, row, tc.ok, tc.ok)
+		})
+	}
+}
+
+func TestGpuPlacementRejectsContradictoryPeerAccess(t *testing.T) {
+	for _, deployment := range []string{"single", "fleet", "cluster"} {
+		t.Run(deployment, func(t *testing.T) {
+			s := vmSelection()
+			s.Deployment = deployment
+			if deployment != "single" {
+				s.Nodes = 2
+			}
+			contradiction := "cluster"
+			if deployment == "cluster" {
+				s.Interconnect, contradiction = "private_network", "isolated"
+			}
+			row := vmPlacement(s)
+			network := row["network"].(map[string]any)
+			network["peerAccess"] = contradiction
+			checkMachineTerms(t, s, row, false, false)
+			delete(network, "peerAccess")
+			checkMachineTerms(t, s, row, true, true)
+		})
+	}
+}
+
+func TestGpuAvailableAndQuoteNeedStockForTheWholeTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		nodes    int
+		override map[string]any
+		ok       bool
+	}{
+		{"unquantified single", 1, map[string]any{"capacityBasis": "single_node", "availableNodes": nil}, true},
+		{"sold out single", 1, map[string]any{"availableNodes": 0}, false},
+		{"unknown basis", 1, map[string]any{"capacityBasis": "unknown"}, false},
+		{"no observation", 1, map[string]any{"observedAt": nil}, false},
+		{"no expiry", 1, map[string]any{"expiresAt": nil}, false},
+		{"no group count", 3, map[string]any{"availableNodes": nil}, false},
+		{"single evidence for group", 3, map[string]any{"capacityBasis": "single_node"}, false},
+		{"minimum ready only", 3, map[string]any{"availableNodes": 2}, false},
+		{"full target", 3, map[string]any{"capacityBasis": "exact_group", "availableNodes": 3}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := vmSelection()
+			if tc.nodes > 1 {
+				s.Deployment, s.Nodes, s.MinReadyNodes = "fleet", tc.nodes, 2
+			}
+			placement := vmPlacement(s)
+			maps.Copy(placement, tc.override)
+			checkMachineTerms(t, s, placement, tc.ok, true)
+		})
+	}
+}
+
+func TestGpuLimitedSearchAndZeroDeltaResize(t *testing.T) {
+	s := vmSelection()
+	s.Deployment, s.Nodes, s.MinReadyNodes = "fleet", 3, 2
+	match := vmPlacement(s)
+	match["status"], match["reason"], match["next"] = "limited", "insufficient_nodes", "Choose fewer workers."
+	match["price"], match["availableNodes"], match["expiresAt"] = nil, 2, vmAt
+	quote := vmQuote(s, "fleet")
+	quote["resizeFleetId"], quote["availableNodes"] = vmID, 0
+	client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /v1/gpu/offers/search": gpuJSON(200, map[string]any{
+			"coverage": "complete", "facets": searchFacets(), "matches": []any{match}, "excluded": []any{}, "alternatives": []any{},
+		}),
+		"POST /v1/gpu/fleets/quote": gpuJSON(200, quote),
+	})
+	ctx := context.Background()
+	if result, err := client.Gpu.Offers.Search(ctx, &s); err != nil || len(result.Matches) != 1 || result.Matches[0].Status != "limited" {
+		t.Fatalf("limited search: %+v, %v", result, err)
+	}
+	if q, err := client.Gpu.Fleets.QuoteResize(ctx, vmID, &s); err != nil || q.AvailableNodes == nil || *q.AvailableNodes != 0 {
+		t.Fatalf("a reduction does not require free workers: %+v, %v", q, err)
 	}
 }
 

@@ -65,7 +65,15 @@ func vmAllocation(s aireserveruntime.GpuSelection, kind, status string) map[stri
 type allocationAPI interface {
 	Quote(context.Context, *aireserveruntime.GpuSelection) (*aireserveruntime.GpuAllocationQuote, error)
 	Launch(context.Context, *aireserveruntime.LaunchAllocationInput) (*aireserveruntime.GpuOperation, error)
+	Get(context.Context, string) (*aireserveruntime.GpuAllocation, error)
+	List(context.Context) ([]aireserveruntime.GpuAllocation, error)
 	Terminate(context.Context, string, *string) (*aireserveruntime.GpuOperation, error)
+}
+
+func allocationCollection(gpu *aireserveruntime.GpuService, collection string) allocationAPI {
+	return map[string]allocationAPI{
+		"machines": gpu.Machines, "fleets": gpu.Fleets, "machine-clusters": gpu.MachineClusters,
+	}[collection]
 }
 
 func TestGpuAllocationLifecycle(t *testing.T) {
@@ -113,9 +121,7 @@ func TestGpuAllocationLifecycle(t *testing.T) {
 				},
 				"GET /v1/gpu/operations/op-end": gpuJSON(200, map[string]string{"status": "succeeded"}),
 			})
-			api := map[string]allocationAPI{
-				"machines": client.Gpu.Machines, "fleets": client.Gpu.Fleets, "machine-clusters": client.Gpu.MachineClusters,
-			}[tc.collection]
+			api := allocationCollection(client.Gpu, tc.collection)
 			ctx := context.Background()
 			q, err := api.Quote(ctx, &s)
 			if err != nil || q.QuoteID != "signed.quote" || q.Kind != tc.kind || q.ImageProfile.Driver != "580" ||

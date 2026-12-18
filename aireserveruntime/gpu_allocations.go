@@ -81,9 +81,10 @@ func (s gpuAllocations) quote(ctx context.Context, input *GpuSelection, resizeID
 	}
 	// The signed quote echoes the entire selection. An alternative, even at
 	// a lower price, is never an acceptable replacement for that intent.
-	if !validQuoteID(out.QuoteID) || out.ExpiresAt == "" || !sameGpuID(out.ResizeFleetID, resizeID) ||
-		!reflect.DeepEqual(out.Selection, body.GpuSelection) || !out.matchesProduct(s.resource, false) {
-		return nil, &types.SdkError{Message: "GPU quote does not match the requested configuration or price ceiling"}
+	if !validQuoteID(out.QuoteID) || !sameGpuID(out.ResizeFleetID, resizeID) ||
+		!reflect.DeepEqual(out.Selection, body.GpuSelection) || !out.matchesProduct(s.resource, false) ||
+		!hasGpuStock(body.Nodes, out.CapacityBasis, out.AvailableNodes, deref(out.ObservedAt), out.ExpiresAt, resizeID != "") {
+		return nil, &types.SdkError{Message: "GPU quote does not confirm the requested configuration, capacity or price ceiling"}
 	}
 	return &out, nil
 }
@@ -94,7 +95,7 @@ func (a *GpuAllocationTerms) matchesProduct(resource gpuResource, handedOver boo
 	return a.Kind == product.kind && a.Deployment == product.deployment && a.Deployment == s.Deployment &&
 		a.Environment == s.Environment && (resource == resourceFleets || a.Environment != "container") &&
 		a.PurchasingModel == s.PurchasingModel && (s.PurchasingModel != "spot" || s.MaxHourlyPrice != "") &&
-		a.Hardware.matches(s, a.Accelerator, true) && a.Network.matches(s) &&
+		gpuRegionCovers(s.Region, deref(a.Region)) && a.Hardware.matches(s, a.Accelerator) && a.Network.matches(s) &&
 		a.Storage.matches(s.Storage, handedOver) && a.Price.withinLimit(s) &&
 		(s.OSProfile == "" || a.ImageProfile != nil && a.ImageProfile.ID == s.OSProfile) &&
 		a.Capabilities.supports(s) && a.CapacityBasis != "" && (a.AvailableNodes == nil || *a.AvailableNodes >= 0)
