@@ -344,6 +344,11 @@ func gpuRegionCovers(requested, actual string) bool {
 		requested == "asia_pacific" && actual == "oceania"
 }
 
+func validGpuTimestamp(value string) bool {
+	_, err := time.Parse(time.RFC3339Nano, value)
+	return err == nil
+}
+
 // Only new offers and quotes need stock evidence. For a scoped resize the
 // gateway knows the current fleet size and checks just the delta, possibly zero.
 func hasGpuStock(nodes int, basis string, count *int, observedAt, expiresAt string, resize bool) bool {
@@ -352,13 +357,8 @@ func hasGpuStock(nodes int, basis string, count *int, observedAt, expiresAt stri
 		return false
 	}
 	// The gateway assesses freshness. Do not compare its times to the client clock.
-	if _, err := time.Parse(time.RFC3339Nano, observedAt); err != nil {
-		return false
-	}
-	if _, err := time.Parse(time.RFC3339Nano, expiresAt); err != nil {
-		return false
-	}
-	return count == nil || *count >= nodes || resize && *count >= 0
+	return validGpuTimestamp(observedAt) && validGpuTimestamp(expiresAt) &&
+		(count == nil || *count >= nodes || resize && *count >= 0)
 }
 
 // Only alternatives may change the requested shape.

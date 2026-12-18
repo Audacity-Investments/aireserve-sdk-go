@@ -176,25 +176,33 @@ func TestGpuPerCardRateFloorsComputeMicrosAcrossAllNodes(t *testing.T) {
 func TestGpuVolumeHandoverPersistsThroughRelease(t *testing.T) {
 	s := vmSelection()
 	s.Storage = &aireserveruntime.GpuSelectionStorage{Class: "disk", MinGiB: 100}
-	for _, status := range []string{"provisioning", "verifying", "running", "terminated"} {
-		t.Run(status, func(t *testing.T) {
-			row := vmAllocation(s, "machine", status)
+	for _, tc := range []struct {
+		name, status string
+		override     map[string]any
+		ok           bool
+	}{
+		{"no readiness", "provisioning", map[string]any{"readyAt": nil}, false},
+		{"no acceptance", "verifying", map[string]any{"acceptance": nil}, false},
+		{"invalid readiness", "running", map[string]any{"readyAt": "not-a-time"}, false},
+		{"empty acceptance", "running", map[string]any{"acceptance": map[string]any{}}, false},
+		{"invalid check time", "running", map[string]any{"acceptance": map[string]any{"gpuCount": 1, "checkedAt": "today"}}, false},
+		{"wrong count", "terminated", map[string]any{"acceptance": map[string]any{"gpuCount": 2, "checkedAt": vmAt}}, false},
+		{"delivered", "running", nil, true},
+		{"released", "terminated", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := vmAllocation(s, "machine", tc.status)
 			maps.Copy(row, vmDiskPlacement(s))
 			row["storage"].(map[string]any)["volumeId"] = vmKey
 			row["storage"].(map[string]any)["growable"] = false
-			if status == "provisioning" {
-				row["readyAt"] = nil
-			}
-			if status == "verifying" {
-				row["acceptance"] = nil
-			}
+			maps.Copy(row, tc.override)
 			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
 				"GET /v1/gpu/machines/" + vmID: gpuJSON(200, row),
 			})
 			got, err := client.Gpu.Machines.Get(context.Background(), vmID)
-			if status == "provisioning" || status == "verifying" {
+			if !tc.ok {
 				if got != nil || err == nil {
-					t.Fatal("accepted an assigned volume before handover")
+					t.Fatal("accepted an assigned volume without verified handover")
 				}
 				return
 			}
@@ -203,6 +211,52 @@ func TestGpuVolumeHandoverPersistsThroughRelease(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGpuSharedVolumeRequiresClusterHandover(t *testing.T) {
+	for _, tc := range []struct {
+		name, link string
+		override   map[string]any
+		ok         bool
+	}{
+		{"private", "private_network", nil, true},
+		{"missing peer check", "private_network", map[string]any{"peerNetworkVerified": false}, false},
+		{"partial proof", "private_network", map[string]any{"gpuCount": 1}, false},
+		{"verified fabric", "infiniband", nil, true},
+		{"unverified fabric", "infiniband", map[string]any{"fabricVerified": false}, false},
+		{"no bandwidth", "infiniband", map[string]any{"ncclBusBandwidthGBps": nil}, false},
+		{"zero bandwidth", "infiniband", map[string]any{"ncclBusBandwidthGBps": 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := vmSelection()
+			s.Deployment, s.Nodes, s.Interconnect = "cluster", 2, tc.link
+			s.Storage = &aireserveruntime.GpuSelectionStorage{Class: "shared", MinGiB: 100}
+			row := vmDiskPlacement(s)
+			row["price"].(map[string]any)["totalRunningUsdPerHour"] = "4.350000"
+			disk := row["storage"].(map[string]any)
+			disk["volumeId"], disk["class"], disk["scope"], disk["growable"] = vmKey, "shared", "group", false
+			proof := map[string]any{
+				"gpuCount": 2, "peerNetworkVerified": true, "fabricVerified": false, "ncclBusBandwidthGBps": nil, "checkedAt": vmAt,
+			}
+			if tc.link == "infiniband" {
+				row["network"].(map[string]any)["scope"] = "single_fabric"
+				proof["fabricVerified"], proof["ncclBusBandwidthGBps"] = true, 440.5
+			}
+			maps.Copy(proof, tc.override)
+			row["acceptance"] = proof
+			checkMachineTerms(t, s, row, false, tc.ok)
+		})
+	}
+}
+
+func TestGpuReattachedVolumeKeepsItsIDBeforeHandover(t *testing.T) {
+	s := vmSelection()
+	s.Storage = &aireserveruntime.GpuSelectionStorage{Class: "disk", VolumeID: vmKey}
+	row := vmDiskPlacement(s)
+	disk := row["storage"].(map[string]any)
+	disk["volumeId"], disk["growable"], disk["requestedGiB"] = vmKey, false, 128
+	row["readyAt"], row["acceptance"] = nil, nil
+	checkMachineTerms(t, s, row, true, true)
 }
 
 func TestGpuExactAcceleratorMemoryFloor(t *testing.T) {

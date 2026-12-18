@@ -84,13 +84,26 @@ func (b *GpuAllocationBilling) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// Only a fixed VM disk or cluster filesystem can acquire an ID at handover.
+// The original proof survives release, even when no nodes are still running.
+func (a *GpuAllocation) hasVolumeHandover() bool {
+	proof := a.Acceptance
+	if a.Environment != "vm" || a.Storage == nil || a.Storage.Growable || proof == nil ||
+		proof.GPUCount != a.Hardware.TotalGpus || !validGpuTimestamp(deref(a.ReadyAt)) || !validGpuTimestamp(proof.CheckedAt) {
+		return false
+	}
+	if a.Kind == "machine" {
+		return a.Storage.Class == "disk"
+	}
+	if a.Kind != "machine_cluster" || a.Storage.Class != "shared" || !proof.PeerNetworkVerified {
+		return false
+	}
+	return a.Network.Scope == "private" || a.Network.Scope == "single_fabric" && proof.FabricVerified &&
+		proof.NCCLBusBandwidthGBps != nil && *proof.NCCLBusBandwidthGBps > 0
+}
+
 func (a *GpuAllocation) validFor(resource gpuResource) bool {
-	// Only a new fixed VM disk or shared cluster volume gains an ID at
-	// handover. Readiness and acceptance remain on the row after release.
-	allowAssignedID := a.Environment == "vm" && a.Acceptance != nil && strings.TrimSpace(deref(a.ReadyAt)) != "" &&
-		a.Storage != nil && !a.Storage.Growable && (a.Kind == "machine" && a.Storage.Class == "disk" ||
-		a.Kind == "machine_cluster" && a.Storage.Class == "shared")
-	if validateGpuSelection(&a.Selection) != nil || !a.matchesProduct(resource, allowAssignedID) ||
+	if validateGpuSelection(&a.Selection) != nil || !a.matchesProduct(resource, a.hasVolumeHandover()) ||
 		a.Status == "" || a.Generation < 1 || a.Phase == "" || a.Nodes == nil || a.NextActions == nil ||
 		a.Progress.TargetNodes < 1 || a.Billing.BilledSeconds < 0 || !gpuSearchUSD.MatchString(a.Billing.MeteredUsd) {
 		return false
