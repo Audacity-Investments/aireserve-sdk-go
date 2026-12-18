@@ -53,12 +53,23 @@ func (f *GpuOperationFailure) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// Code and message come from the envelope. Require at least one usable
+// diagnostic beyond those, not just legacy metadata such as volumeId.
+func (f *GpuOperationFailure) hasDetails() bool {
+	return f != nil && (f.Actor != "" || f.Next != "" || f.Phase != "" || f.Reason != "" ||
+		f.Retryable != nil || f.RetryAfterSeconds != nil || f.Reference != "" || f.BillingImpact != "" ||
+		len(f.MemberIDs) != 0 || len(f.Alternatives) != 0)
+}
+
 // Immediate refusals put the same information under error.details, with code
 // and message on the envelope. Preserve the existing typed exception chain.
 func parseGpuError(body []byte, status int, headers http.Header) error {
 	err := parseErrorBody(body, status, headers)
 	var api *types.APIError
-	if !errors.As(err, &api) || api.Details == nil {
+	if !errors.As(err, &api) {
+		return err
+	}
+	if _, ok := api.Details.(map[string]any); !ok {
 		return err
 	}
 	var envelope struct {
@@ -66,7 +77,7 @@ func parseGpuError(body []byte, status int, headers http.Header) error {
 			Details *GpuOperationFailure `json:"details"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(body, &envelope) == nil && envelope.Error.Details != nil {
+	if json.Unmarshal(body, &envelope) == nil && envelope.Error.Details.hasDetails() {
 		api.Failure = (*types.OperationFailure)(envelope.Error.Details)
 		api.Failure.Code, api.Failure.Message = api.ErrorCode, api.Message
 	}

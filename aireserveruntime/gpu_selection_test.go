@@ -169,6 +169,54 @@ func TestGpuDiagnosticsSurviveGetWaitAndRefusal(t *testing.T) {
 	}
 }
 
+func TestGpuNonDiagnosticRefusalsRetainTypedErrorAndRawDetails(t *testing.T) {
+	for name, details := range map[string]any{
+		"string": "in use", "number": float64(2), "array": []any{"retry"}, "empty": map[string]any{},
+		"volume only": map[string]any{"volumeId": vmID},
+		"unusable":    map[string]any{"phase": true, "retryable": "no", "retryAfterSeconds": float64(-1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"DELETE /v1/gpu/volumes/" + vmID: gpuJSON(409, map[string]any{
+					"error": map[string]any{"code": "volume_in_use", "message": "Attached.", "details": details},
+				}),
+			})
+			_, err := client.Gpu.Volumes.Delete(context.Background(), vmID, nil)
+			var refusal *types.ValidationException
+			if !errors.As(err, &refusal) || refusal.Failure != nil || refusal.ErrorCode != "volume_in_use" ||
+				!reflect.DeepEqual(refusal.Details, details) || !strings.Contains(refusal.RawBody, `"details":`) {
+				t.Fatalf("unexpected refusal: %#v", err)
+			}
+		})
+	}
+}
+
+func TestGpuRefusalKeepsValidDiagnosticsBesideMalformedFields(t *testing.T) {
+	details := map[string]any{
+		"phase": 7, "reason": "insufficient_nodes", "reference": "ref-1", "retryable": false, "retryAfterSeconds": 0,
+		"memberIds": []any{false, "node-1"}, "cheapestEligibleUsdPerHour": "1.000000",
+		"alternatives": []any{"malformed", vmSelection(), map[string]string{"region": "canada", "totalRunningUsdPerHour": "1.000000"}},
+	}
+	client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /v1/gpu/machines/quote": gpuJSON(409, map[string]any{
+			"success": false, "error": map[string]any{"code": "no_capacity", "message": "No stock.", "details": details},
+		}),
+	})
+	s := vmSelection()
+	_, err := client.Gpu.Machines.Quote(context.Background(), &s)
+	var refusal *types.NoCapacityError
+	if !errors.As(err, &refusal) || refusal.Failure == nil || refusal.Reason != "insufficient_nodes" ||
+		refusal.CheapestEligibleUsdPerHour != "1.000000" || len(refusal.Alternatives) != 1 {
+		t.Fatalf("lost typed capacity details: %#v", err)
+	}
+	f := refusal.Failure
+	if f.Code != "no_capacity" || f.Message != "No stock." || f.Phase != "" || f.Reference != "ref-1" ||
+		f.Retryable == nil || *f.Retryable || f.RetryAfterSeconds == nil || *f.RetryAfterSeconds != 0 ||
+		!reflect.DeepEqual(f.MemberIDs, []string{"node-1"}) || !reflect.DeepEqual(f.Alternatives, []aireserveruntime.GpuSelection{s}) {
+		t.Fatalf("lost valid diagnostics: %+v", f)
+	}
+}
+
 func TestGpuBadDiagnosticsCannotHideATerminalFailure(t *testing.T) {
 	bad := map[string]string{"internal": "not-public"}
 	failure := gpuFailure()

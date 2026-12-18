@@ -265,20 +265,15 @@ func noCapacityError(base types.APIError) *types.NoCapacityError {
 	if err != nil || base.Details == nil {
 		return out
 	}
-	var details struct {
-		Reason                     string                        `json:"reason"`
-		CheapestEligibleUsdPerHour string                        `json:"cheapestEligibleUsdPerHour"`
-		Alternatives               []types.NoCapacityAlternative `json:"alternatives"`
-	}
-	if json.Unmarshal(raw, &details) == nil {
-		out.Reason = details.Reason
-		out.CheapestEligibleUsdPerHour = details.CheapestEligibleUsdPerHour
-		// Machine alternatives are complete selections on Failure, not
-		// container price suggestions with an empty rate.
-		for _, alternative := range details.Alternatives {
-			if alternative.TotalRunningUsdPerHour != "" {
-				out.Alternatives = append(out.Alternatives, alternative)
-			}
+	// One malformed alternative must not hide the reason, rate or other
+	// suggestions. Machine selections belong on Failure, not this price list.
+	fields := diagnosticField[map[string]json.RawMessage](raw)
+	out.Reason = diagnosticField[string](fields["reason"])
+	out.CheapestEligibleUsdPerHour = diagnosticField[string](fields["cheapestEligibleUsdPerHour"])
+	for _, item := range diagnosticField[[]json.RawMessage](fields["alternatives"]) {
+		alternative := diagnosticField[types.NoCapacityAlternative](item)
+		if alternative.TotalRunningUsdPerHour != "" {
+			out.Alternatives = append(out.Alternatives, alternative)
 		}
 	}
 	return out
