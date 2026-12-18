@@ -224,6 +224,7 @@ var (
 	gpuSearchUSD    = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{6}$`)
 	gpuSearchBudget = regexp.MustCompile(`^[0-9]{1,7}(\.[0-9]{1,6})?$`)
 	gpuModelMemory  = regexp.MustCompile(`_([0-9]+)GB$`)
+	gpuClock        = regexp.MustCompile(`T\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
 )
 
 // A null JSON value leaves a previously decoded Go string untouched. Decode
@@ -350,6 +351,11 @@ func gpuRegionCovers(requested, actual string) bool {
 }
 
 func validGpuTimestamp(value string) bool {
+	// time.Parse also accepts single-digit hours, comma fractions and +24:00.
+	value = strings.ToUpper(value)
+	if !gpuClock.MatchString(value) {
+		return false
+	}
 	_, err := time.Parse(time.RFC3339Nano, value)
 	return err == nil
 }
