@@ -193,9 +193,10 @@ func TestGpuSpotQuotesCannotChangeMarketShapeOrCeiling(t *testing.T) {
 		"missing rate":      func(q map[string]any) { delete(q["price"].(map[string]any), "poweredOffUsdPerHour") },
 		"over cap": func(q map[string]any) {
 			p := q["price"].(map[string]any)
-			p["computeUsdPerHour"], p["totalRunningUsdPerHour"] = "12.000001", "12.100001"
+			p["computeUsdPerHour"], p["perGpuUsdPerHour"], p["totalRunningUsdPerHour"] = "12.000001", "12.000001", "12.100001"
 		},
 		"increased limit": func(q map[string]any) { q["price"].(map[string]any)["maxHourlyPrice"] = "12.11" },
+		"decreased limit": func(q map[string]any) { q["price"].(map[string]any)["maxHourlyPrice"] = "12.09" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			q := vmQuote(s, "machine")

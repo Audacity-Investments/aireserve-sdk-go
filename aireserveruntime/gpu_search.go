@@ -309,14 +309,18 @@ func gpuMicros(usd string) int64 {
 	return value
 }
 
-func (p *GpuAllocationPrice) withinLimit(s *GpuSelection) bool {
-	if p == nil {
+// The gateway prices the whole order in integer microdollars, truncating
+// only when dividing compute (not boot or storage) across all GPUs.
+func (p *GpuAllocationPrice) matches(s *GpuSelection, totalGpus int) bool {
+	if p == nil || totalGpus <= 0 {
 		return false
 	}
 	total := gpuMicros(p.TotalRunningUsdPerHour)
 	compute := gpuMicros(p.ComputeUsdPerHour)
 	storage := gpuMicros(p.StorageUsdPerHour)
-	if compute <= 0 || (storage > 0) != (s.Storage != nil) || total != compute+gpuMicros(p.BootAndNetworkUsdPerHour)+storage {
+	if compute <= 0 || total != compute+gpuMicros(p.BootAndNetworkUsdPerHour)+storage ||
+		gpuMicros(p.PerGpuUsdPerHour) != compute/int64(totalGpus) ||
+		(storage > 0) != (s.Storage != nil) || gpuMicros(p.AfterTerminateUsdPerHour) != storage {
 		return false
 	}
 	// Only a volume named in the original selection already bills separately.
@@ -324,14 +328,14 @@ func (p *GpuAllocationPrice) withinLimit(s *GpuSelection) bool {
 	if s.Storage != nil && s.Storage.VolumeID != "" {
 		total -= storage
 	}
-	if p.MaxHourlyPrice != "" && total > gpuMicros(p.MaxHourlyPrice) {
-		return false
+	limit := s.MaxHourlyPrice
+	if p.MaxHourlyPrice != "" {
+		if limit != "" && gpuMicros(limit) != gpuMicros(p.MaxHourlyPrice) {
+			return false
+		}
+		limit = p.MaxHourlyPrice
 	}
-	if s.MaxHourlyPrice == "" {
-		return true
-	}
-	limit := gpuMicros(s.MaxHourlyPrice)
-	return total <= limit && (p.MaxHourlyPrice == "" || gpuMicros(p.MaxHourlyPrice) <= limit)
+	return limit == "" || total <= gpuMicros(limit)
 }
 
 func gpuRegionCovers(requested, actual string) bool {
@@ -369,7 +373,7 @@ func (m *GpuSearchMatch) validFor(s *GpuSelection) bool {
 		m.Network.matches(s) && m.Storage.matches(s.Storage, false) &&
 		(s.OSProfile == "" || m.ImageProfile != nil && m.ImageProfile.ID == s.OSProfile) &&
 		(m.AvailableNodes == nil || *m.AvailableNodes >= 0) &&
-		(m.Price == nil && m.Status != "available" || m.Price.withinLimit(s))
+		(m.Price == nil && m.Status != "available" || m.Price.matches(s, m.Hardware.TotalGpus))
 }
 
 func (a *GpuAllocationStorage) matches(disk *GpuSelectionStorage, handedOver bool) bool {
@@ -381,10 +385,11 @@ func (a *GpuAllocationStorage) matches(disk *GpuSelectionStorage, handedOver boo
 		scope = "group"
 	}
 	if a == nil || a.Class != disk.Class || a.Scope != scope || !a.SurvivesTerminate ||
-		(disk.Growable != nil && *disk.Growable && !a.Growable) || a.AllocatedGiB < a.RequestedGiB {
+		(disk.Growable != nil && *disk.Growable && !a.Growable) ||
+		a.AllocatedGiB < a.RequestedGiB || a.BillableGiB != a.AllocatedGiB {
 		return false
 	}
-	for _, size := range []int{a.RequestedGiB, a.AllocatedGiB, a.BillableGiB, a.StepGiB} {
+	for _, size := range []int{a.RequestedGiB, a.AllocatedGiB, a.StepGiB} {
 		if size == 0 || !validOptionalGiB(size) {
 			return false
 		}

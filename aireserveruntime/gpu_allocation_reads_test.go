@@ -60,6 +60,44 @@ func TestGpuMachineImageAndResourceInspection(t *testing.T) {
 	}
 }
 
+func TestGpuBillingReadbackDistinguishesZeroFromMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		omit        bool
+	}{
+		{"zero seconds", "", false},
+		{"missing seconds", "billedSeconds", true},
+		{"null seconds", "billedSeconds", false},
+		{"missing impact", "billingImpact", true},
+		{"null impact", "billingImpact", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := vmAllocation(vmSelection(), "machine", "running")
+			billing := row["billing"].(map[string]any)
+			billing["billedSeconds"] = 0
+			if tc.omit {
+				delete(billing, tc.field)
+			} else if tc.field != "" {
+				billing[tc.field] = nil
+			}
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"GET /v1/gpu/machines/" + vmID: gpuJSON(200, row),
+			})
+			m, err := client.Gpu.Machines.Get(context.Background(), vmID)
+			if tc.field == "" {
+				if err != nil || m.Billing.BilledSeconds != 0 || m.Billing.BillingImpact != "Running." {
+					t.Fatalf("valid zero: %+v, %v", m, err)
+				}
+			} else {
+				var sdk *types.SdkError
+				if m != nil || !errors.As(err, &sdk) || sdk.Retryable {
+					t.Fatalf("incomplete billing: %+v, %v", m, err)
+				}
+			}
+		})
+	}
+}
+
 func TestGpuConnectionsAndInventoryRequireCurrentAccess(t *testing.T) {
 	const path = "/v1/gpu/machine-clusters/" + vmID
 	node := map[string]any{

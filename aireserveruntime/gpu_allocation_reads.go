@@ -2,6 +2,8 @@ package aireserveruntime
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/url"
 	"slices"
 	"strings"
@@ -60,6 +62,26 @@ func (s gpuAllocations) Get(ctx context.Context, id string) (*GpuAllocation, err
 		return nil, &types.SdkError{Message: "incomplete or mismatched GPU allocation"}
 	}
 	return &out, nil
+}
+
+// UnmarshalJSON distinguishes explicit zero usage from a missing or null
+// billing field without changing the public field types.
+func (b *GpuAllocationBilling) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		MeteredUsd    *string  `json:"meteredUsd"`
+		BilledSeconds *float64 `json:"billedSeconds"`
+		BillingImpact *string  `json:"billingImpact"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.MeteredUsd == nil || wire.BilledSeconds == nil || wire.BillingImpact == nil {
+		return errors.New("incomplete GPU allocation billing")
+	}
+	*b = GpuAllocationBilling{
+		MeteredUsd: *wire.MeteredUsd, BilledSeconds: *wire.BilledSeconds, BillingImpact: *wire.BillingImpact,
+	}
+	return nil
 }
 
 func (a *GpuAllocation) validFor(resource gpuResource) bool {

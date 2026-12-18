@@ -95,6 +95,8 @@ func TestGpuVolumeTermsAcrossSearchQuoteAndReadback(t *testing.T) {
 		{"not growable", minimum, map[string]any{"growable": false}, "2.35", false, false},
 		{"below minimum", minimum, map[string]any{"allocatedGiB": 96}, "2.35", false, false},
 		{"invalid billable size", minimum, map[string]any{"billableGiB": 0}, "2.35", false, false},
+		{"billed for unallocated space", minimum, map[string]any{"billableGiB": 160}, "2.35", false, false},
+		{"billed below allocation", minimum, map[string]any{"billableGiB": 96}, "2.35", false, false},
 		{"invalid allocation step", minimum, map[string]any{"stepGiB": 10_000_001}, "2.35", false, false},
 		{"changed request", minimum, map[string]any{"requestedGiB": 99}, "2.35", false, false},
 		{"rounded exact", exact, map[string]any{"requestedGiB": 128, "allocatedGiB": 160}, "2.35", false, false},
@@ -123,6 +125,49 @@ func TestGpuStorageAndCapCannotDisappearOnReadback(t *testing.T) {
 	checkMachineTerms(t, s, increasedCap, false, false)
 	s.Storage = nil
 	checkMachineTerms(t, s, vmDiskPlacement(s), false, false)
+}
+
+func TestGpuNewDiskRatesAndCeilings(t *testing.T) {
+	for _, tc := range []struct {
+		name, requested, stated, retained string
+		ok                                bool
+	}{
+		{"caller cap alone includes new disk", "2.349999", "", "0.250000", false},
+		{"caller cap at total", "2.35", "", "0.250000", true},
+		{"stated cap alone includes new disk", "", "2.349999", "0.250000", false},
+		{"equivalent caps", "2.35", "2.350000", "0.250000", true},
+		{"different caps above total", "3", "2.99", "0.250000", false},
+		{"wrong retained rate", "3", "3", "0.249999", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := vmSelection()
+			s.Storage = &aireserveruntime.GpuSelectionStorage{Class: "disk", MinGiB: 100}
+			s.MaxHourlyPrice = tc.requested
+			row := vmDiskPlacement(s)
+			price := row["price"].(map[string]any)
+			price["afterTerminateUsdPerHour"] = tc.retained
+			if tc.stated == "" {
+				delete(price, "maxHourlyPrice")
+			} else {
+				price["maxHourlyPrice"] = tc.stated
+			}
+			checkMachineTerms(t, s, row, tc.ok, tc.ok)
+		})
+	}
+}
+
+func TestGpuPerCardRateFloorsComputeMicrosAcrossAllNodes(t *testing.T) {
+	s := vmSelection()
+	s.Deployment, s.Nodes, s.GpusPerNode = "fleet", 3, 2
+	for _, rate := range []string{"1.666666", "1.666667", "5.000000"} {
+		t.Run(rate, func(t *testing.T) {
+			row := vmPlacement(s)
+			p := row["price"].(map[string]any)
+			p["computeUsdPerHour"], p["totalRunningUsdPerHour"], p["perGpuUsdPerHour"] = "10.000001", "10.100001", rate
+			ok := rate == "1.666666" // 10,000,001 microdollars divided by six GPUs, without rounding up.
+			checkMachineTerms(t, s, row, ok, ok)
+		})
+	}
 }
 
 func TestGpuVolumeHandoverPersistsThroughRelease(t *testing.T) {
