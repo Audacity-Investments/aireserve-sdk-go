@@ -191,6 +191,24 @@ func TestGpuNonDiagnosticRefusalsRetainTypedErrorAndRawDetails(t *testing.T) {
 	}
 }
 
+func TestGpuLegacyVolumeRefusalIsNotAnAllocationFailure(t *testing.T) {
+	details := map[string]any{
+		"reason": "volume_location", "volumeId": vmID, "volumeRegion": "canada",
+		"alternatives": []any{map[string]any{"region": "europe", "totalRunningUsdPerHour": "2.100000"}},
+	}
+	client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"POST /v1/gpu/instances/quote": gpuJSON(409, map[string]any{
+			"error": map[string]any{"code": "no_capacity", "message": "Wrong location.", "details": details},
+		}),
+	})
+	_, err := client.Gpu.Instances.Quote(context.Background(), &aireserveruntime.InstanceRequest{Accelerator: "H100_80GB", VolumeID: vmID})
+	var refusal *types.NoCapacityError
+	if !errors.As(err, &refusal) || refusal.Failure != nil || refusal.Reason != "volume_location" ||
+		len(refusal.Alternatives) != 1 || !reflect.DeepEqual(refusal.Details, details) {
+		t.Fatalf("unexpected legacy refusal: %#v", err)
+	}
+}
+
 func TestGpuRefusalKeepsValidDiagnosticsBesideMalformedFields(t *testing.T) {
 	details := map[string]any{
 		"phase": 7, "reason": "insufficient_nodes", "reference": "ref-1", "retryable": false, "retryAfterSeconds": 0,

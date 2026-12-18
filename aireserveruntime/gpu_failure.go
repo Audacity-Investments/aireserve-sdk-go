@@ -53,10 +53,10 @@ func (f *GpuOperationFailure) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Code and message come from the envelope. Require at least one usable
-// diagnostic beyond those, not just legacy metadata such as volumeId.
+// Legacy NoCapacityError already carries the reason and volume details.
+// Don't synthesize a provisioning failure from those fields alone.
 func (f *GpuOperationFailure) hasDetails() bool {
-	return f != nil && (f.Actor != "" || f.Next != "" || f.Phase != "" || f.Reason != "" ||
+	return f != nil && (f.Actor != "" || f.Next != "" || f.Phase != "" ||
 		f.Retryable != nil || f.RetryAfterSeconds != nil || f.Reference != "" || f.BillingImpact != "" ||
 		len(f.MemberIDs) != 0 || len(f.Alternatives) != 0)
 }
