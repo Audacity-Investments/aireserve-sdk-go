@@ -495,9 +495,18 @@ func (s *GpuOperationsService) Get(ctx context.Context, operationID string) (*Gp
 	if !validGpuID(operationID) {
 		return nil, &types.SdkError{Message: "a GPU operation ID is required"}
 	}
-	var out GpuOperationRecord
-	if err := s.t.get(ctx, "/v1/gpu/operations/"+url.PathEscape(operationID), &out); err != nil {
+	// Older records omit state. When supplied it must agree with status
+	// before a waiter can report success or read the resource.
+	var wire struct {
+		GpuOperationRecord
+		State json.RawMessage `json:"state"`
+	}
+	if err := s.t.get(ctx, "/v1/gpu/operations/"+url.PathEscape(operationID), &wire); err != nil {
 		return nil, err
+	}
+	out := &wire.GpuOperationRecord
+	if wire.State != nil && (json.Unmarshal(wire.State, &out.State) != nil || out.State != out.Status) {
+		return nil, &types.SdkError{Message: "GPU operation state does not match status"}
 	}
 	if out.Status == "" || (out.ID != "" && !sameGpuID(out.ID, operationID)) ||
 		(out.OperationID != "" && !sameGpuID(out.OperationID, operationID)) {
@@ -506,7 +515,7 @@ func (s *GpuOperationsService) Get(ctx context.Context, operationID string) (*Gp
 	if out.Failure != nil && out.Failure.Code == "" {
 		out.Failure = nil
 	}
-	return &out, nil
+	return out, nil
 }
 
 // Wait polls until terminal and returns the record.

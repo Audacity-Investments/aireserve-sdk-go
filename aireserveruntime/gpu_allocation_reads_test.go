@@ -178,6 +178,10 @@ func TestGpuEventsResumeAfterEmptyPagesWithoutLosingPrecision(t *testing.T) {
 				gpuJSON(200, map[string]any{"data": []any{event(c2)}, "nextCursor": nil})(w, r)
 			case c2:
 				gpuJSON(200, map[string]any{"data": []any{}, "nextCursor": nil})(w, r)
+			case "2":
+				gpuJSON(200, map[string]any{"data": []any{}, "nextCursor": "2"})(w, r)
+			case "3":
+				gpuJSON(200, map[string]any{"data": []any{event("3")}, "nextCursor": "3"})(w, r)
 			default:
 				gpuJSON(200, map[string]any{"data": []any{}})(w, r)
 			}
@@ -193,13 +197,49 @@ func TestGpuEventsResumeAfterEmptyPagesWithoutLosingPrecision(t *testing.T) {
 		}
 		cursor = page.ResumeCursor(cursor)
 	}
-	if _, err := client.Gpu.Machines.Events(ctx, vmID, "1"); err == nil {
-		t.Fatal("accepted page with missing nextCursor")
+	for _, cursor := range []string{"1", "2", "3"} {
+		var sdk *types.SdkError
+		if page, err := client.Gpu.Machines.Events(ctx, vmID, cursor); page != nil || !errors.As(err, &sdk) || sdk.Retryable {
+			t.Fatalf("accepted missing or repeated nextCursor after %q: %+v, %v", cursor, page, err)
+		}
+	}
+}
+
+func TestGpuOperationStateMustAgreeWithStatusWhenPresent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		ok   bool
+	}{
+		{"legacy", map[string]any{"status": "succeeded"}, true},
+		{"consistent", map[string]any{"status": "succeeded", "state": "succeeded"}, true},
+		{"false success", map[string]any{"status": "succeeded", "state": "failed"}, false},
+		{"false failure", map[string]any{"status": "failed", "state": "succeeded"}, false},
+		{"empty", map[string]any{"status": "succeeded", "state": ""}, false},
+		{"null", map[string]any{"status": "succeeded", "state": nil}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := newRouteServer(t, map[string]func(http.ResponseWriter, *http.Request){
+				"GET /v1/gpu/operations/op": gpuJSON(200, tc.body),
+			})
+			record, err := client.Gpu.Operations.Get(context.Background(), "op")
+			if tc.ok {
+				wantState, _ := tc.body["state"].(string)
+				if err != nil || record.Status != "succeeded" || record.State != wantState {
+					t.Fatalf("valid operation: %+v, %v", record, err)
+				}
+			} else {
+				var sdk *types.SdkError
+				if record != nil || !errors.As(err, &sdk) || sdk.Retryable {
+					t.Fatalf("invalid state: %+v, %v", record, err)
+				}
+			}
+		})
 	}
 }
 
 func TestGpuAllocationWaitRejectsMismatchedReceiptsAndReadbacks(t *testing.T) {
-	for _, field := range []string{"id", "operationId", "resourceId", "resourceType", "row.id", "row.kind"} {
+	for _, field := range []string{"id", "operationId", "resourceId", "resourceType", "state", "row.id", "row.kind"} {
 		t.Run(field, func(t *testing.T) {
 			record := map[string]string{"id": "op", "operationId": "op", "status": "succeeded", "resourceType": "machine", "resourceId": vmID}
 			row := vmAllocation(vmSelection(), "machine", "running")

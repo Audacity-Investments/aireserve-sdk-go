@@ -188,8 +188,7 @@ func (s gpuAllocations) Events(ctx context.Context, id, cursor string) (*GpuEven
 	if err := s.read(ctx, id, suffix, &out); err != nil {
 		return nil, err
 	}
-	if out.Data == nil || out.NextCursor != nil && (strings.TrimSpace(*out.NextCursor) == "" ||
-		(*out.NextCursor == cursor && len(out.Data) != 0)) {
+	if out.Data == nil || out.NextCursor != nil && (strings.TrimSpace(*out.NextCursor) == "" || *out.NextCursor == cursor) {
 		return nil, &types.SdkError{Message: "invalid GPU event page or cursor"}
 	}
 	for _, event := range out.Data {
