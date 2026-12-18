@@ -182,6 +182,8 @@ func TestGpuEventsResumeAfterEmptyPagesWithoutLosingPrecision(t *testing.T) {
 				gpuJSON(200, map[string]any{"data": []any{}, "nextCursor": "2"})(w, r)
 			case "3":
 				gpuJSON(200, map[string]any{"data": []any{event("3")}, "nextCursor": "3"})(w, r)
+			case "4":
+				gpuJSON(200, map[string]any{"data": []any{}, "nextCursor": " "})(w, r)
 			default:
 				gpuJSON(200, map[string]any{"data": []any{}})(w, r)
 			}
@@ -197,10 +199,18 @@ func TestGpuEventsResumeAfterEmptyPagesWithoutLosingPrecision(t *testing.T) {
 		}
 		cursor = page.ResumeCursor(cursor)
 	}
-	for _, cursor := range []string{"1", "2", "3"} {
+	page, err := client.Gpu.Machines.Events(ctx, vmID, "2")
+	if err != nil || len(page.Data) != 0 || page.NextCursor == nil || *page.NextCursor != "2" || page.ResumeCursor("2") != "2" {
+		t.Fatalf("empty tail lost its cursor: %+v, %v", page, err)
+	}
+	before := rs.count()
+	if _, err := client.Gpu.Machines.Events(ctx, vmID, " "); err == nil || rs.count() != before {
+		t.Fatal("blank cursor reached the gateway")
+	}
+	for _, cursor := range []string{"1", "3", "4"} {
 		var sdk *types.SdkError
 		if page, err := client.Gpu.Machines.Events(ctx, vmID, cursor); page != nil || !errors.As(err, &sdk) || sdk.Retryable {
-			t.Fatalf("accepted missing or repeated nextCursor after %q: %+v, %v", cursor, page, err)
+			t.Fatalf("accepted invalid nextCursor after %q: %+v, %v", cursor, page, err)
 		}
 	}
 }

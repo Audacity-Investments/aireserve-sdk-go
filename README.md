@@ -123,8 +123,10 @@ All three collections support `List(ctx)` (all pages), `Get(ctx, id)`,
 `ssh-config` or `ansible`). Refresh access after a restart or replacement.
 If access is unavailable, check `Reason` and `Next`. Read lifecycle events with
 `page, err := client.Gpu.Machines.Events(ctx, id, cursor)` starting with `""`.
-After each successful page, use `cursor = page.ResumeCursor(cursor)`. A nil
-`page.NextCursor` means you're caught up; pause before polling again.
+After a successful read, check `page.NextCursor == nil || *page.NextCursor == cursor`
+**before** updating `cursor = page.ResumeCursor(cursor)`. Either condition means
+you're caught up: stop or pause before polling again. Only an empty page may
+echo the cursor you sent.
 
 Use `Machines.Action` or `Fleets.NodeAction` / `MachineClusters.NodeAction`
 with a `GpuNodeActionInput` from the member's `NextActions` and `Generation`.

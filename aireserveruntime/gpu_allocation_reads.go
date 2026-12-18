@@ -193,9 +193,13 @@ func (s gpuAllocations) Inventory(ctx context.Context, id, format string) (*GpuI
 
 // Events reads a page of lifecycle events after cursor ("" starts at the
 // beginning). Keep the cursor as a string and use ResumeCursor between polls.
+// Pause before polling again if NextCursor is nil or echoes cursor on an empty page.
 func (s gpuAllocations) Events(ctx context.Context, id, cursor string) (*GpuEvents, error) {
 	suffix := "/events"
 	if cursor != "" {
+		if strings.TrimSpace(cursor) == "" {
+			return nil, &types.SdkError{Message: "invalid GPU event cursor"}
+		}
 		suffix += "?cursor=" + url.QueryEscape(cursor)
 	}
 	// An explicit null ends pagination. An omitted cursor leaves an invalid
@@ -204,7 +208,8 @@ func (s gpuAllocations) Events(ctx context.Context, id, cursor string) (*GpuEven
 	if err := s.read(ctx, id, suffix, &out); err != nil {
 		return nil, err
 	}
-	if out.Data == nil || out.NextCursor != nil && (strings.TrimSpace(*out.NextCursor) == "" || *out.NextCursor == cursor) {
+	if next := out.NextCursor; out.Data == nil || next != nil &&
+		(strings.TrimSpace(*next) == "" || len(out.Data) > 0 && *next == cursor) {
 		return nil, &types.SdkError{Message: "invalid GPU event page or cursor"}
 	}
 	for _, event := range out.Data {
